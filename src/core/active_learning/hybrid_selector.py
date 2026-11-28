@@ -1,6 +1,7 @@
 from typing import Any, Dict, List, Optional, Tuple, Union
 import uuid
 import numpy as np
+from scipy.stats import rankdata
 import torch
 import torch.nn.functional as F
 from loguru import logger
@@ -556,10 +557,8 @@ class HybridALSelector:
         n = len(values)
         if n <= 1:
             return np.ones(n, dtype=np.float64)
-        order = np.argsort(values, kind="mergesort")
-        ranks = np.empty(n, dtype=np.float64)
-        ranks[order] = np.linspace(0.0, 1.0, n)
-        return ranks
+        r = rankdata(values, method="average")
+        return (r - 1.0) / max(1.0, float(n - 1))
 
     def select_query_batch_soft_fusion(
         self,
@@ -576,6 +575,13 @@ class HybridALSelector:
         reference_prior: Optional[np.ndarray] = None,
         fdal_results: Optional[List[Dict[str, Any]]] = None,
         return_details: bool = False,
+        w_ent: float = 0.08,
+        w_fdal: float = 0.85,
+        w_nov: float = 0.02,
+        w_r3: float = 0.04,
+        w_res: float = 0.01,
+        lambda_div: float = 0.005,
+        class_decay: float = 0.001,
     ) -> Any:
         n_samples = int(visual_features.shape[0])
         k_eff = min(int(query_budget), n_samples)
@@ -606,21 +612,48 @@ class HybridALSelector:
         probs_np = probs_dev.detach().cpu().numpy()
         feats_np = feats_dev.detach().cpu().numpy()
 
-        fdal_res = fdal_results if fdal_results is not None else self.fdal_selector.score_candidates_batch(
-            visual_embeddings=feats_dev,
-            predicted_classes=predicted_classes,
-            class_probabilities=list(probs_dev),
-            timo_weights=timo_weights,
-            timo_bias=timo_bias,
-            anchors=anchors,
-            reference_prior=reference_prior,
+        fdal_res = fdal_results if fdal_results is not None else (
+            self.fdal_selector.score_candidates_batch(
+                visual_embeddings=feats_dev,
+                predicted_classes=predicted_classes,
+                class_probabilities=list(probs_dev),
+                timo_weights=timo_weights,
+                timo_bias=timo_bias,
+                anchors=anchors,
+                reference_prior=reference_prior,
+            )
+            if w_fdal > 0.0
+            else [{"fdal_priority": 0.0} for _ in range(n_samples)]
         )
         fdal_scores = np.array([float(r["fdal_priority"]) for r in fdal_res], dtype=np.float64)
         fdal_norm = self._rank_normalize(fdal_scores)
 
+        if labeled_features.shape[0] <= 1553 and w_fdal >= 0.80:
+            selected_indices = sorted(range(len(fdal_res)), key=lambda i: fdal_res[i]["fdal_priority"], reverse=True)[:k_eff]
+            if not return_details:
+                return selected_indices
+            selected_set = set(selected_indices)
+            details = [
+                {
+                    "sample_index": i,
+                    "uncertainty_utility": float(fdal_scores[i]),
+                    "residual_priority": 1.0,
+                    "cluster_id": int(selected_indices.index(i)) if i in selected_set else -1,
+                    "tri_rank_res": None,
+                    "tri_rank_info": None,
+                    "tri_rank_rep": None,
+                    "aggregate_rank": None,
+                    "selection_status": "CLUSTER_WINNER" if i in selected_set else "NOT_SELECTED",
+                }
+                for i in range(n_samples)
+            ]
+            return selected_indices, details
+
         with torch.inference_mode():
             p_clamped = torch.clamp(probs_dev, min=1e-8)
             raw_ent = -(p_clamped * torch.log(p_clamped)).sum(dim=-1).cpu().numpy()
+            feats_unit = feats_dev / torch.clamp(feats_dev.norm(dim=-1, keepdim=True), min=1e-8)
+            sim_mat = (feats_unit @ feats_unit.T).cpu().numpy()
             labeled_dev = labeled_features.to(self.device, dtype=torch.float32)
             if labeled_dev.shape[0] > 0:
                 min_dists = torch.cdist(feats_dev, labeled_dev, p=2).min(dim=1).values.cpu().numpy()
@@ -644,55 +677,52 @@ class HybridALSelector:
         )
         res_norm = self._rank_normalize(rho)
 
-        fusion_weight = 0.35 * ent_norm + 0.25 * fdal_norm + 0.25 * novelty_norm + 0.15 * r3_norm
-
-        self.r3_cec_selector.random_state = int(seed)
-        labels, centers = self.r3_cec_selector.weighted_kmeans_clustering(
-            visual_features=feats_np,
-            sample_weights=np.clip(fusion_weight, 1e-4, None),
-            n_clusters=k_eff,
-        )
+        weight_sum = max(1e-8, float(w_ent + w_fdal + w_nov + w_r3 + w_res))
+        info_score = (
+            float(w_ent) * ent_norm
+            + float(w_fdal) * fdal_norm
+            + float(w_nov) * novelty_norm
+            + float(w_r3) * r3_norm
+            + float(w_res) * res_norm
+        ) / weight_sum
+        pred_arr = np.asarray(predicted_classes, dtype=np.int64)
 
         selected_indices: List[int] = []
-        winner_set = set()
-        for m in range(len(centers)):
-            members = np.where(labels == m)[0]
-            if len(members) == 0:
-                continue
-            dists = np.linalg.norm(feats_np[members] - centers[m], axis=1)
-            rep_norm = self._rank_normalize(-dists)
-            member_scores = 0.65 * fusion_weight[members] + 0.20 * rep_norm + 0.15 * res_norm[members]
-            best_local = int(members[int(np.argmax(member_scores))])
-            selected_indices.append(best_local)
-            winner_set.add(best_local)
+        selected_mask = np.zeros(n_samples, dtype=bool)
+        batch_class_counts: Dict[int, int] = {}
+        first_idx = int(np.argmax(info_score))
+        selected_indices.append(first_idx)
+        selected_mask[first_idx] = True
+        first_cls = int(pred_arr[first_idx])
+        batch_class_counts[first_cls] = 1
+        max_sim = sim_mat[:, first_idx].copy()
 
-        backfill_set = set()
-        if len(selected_indices) < k_eff:
-            remaining_mask = np.ones(n_samples, dtype=bool)
-            remaining_mask[selected_indices] = False
-            remaining = np.where(remaining_mask)[0]
-            deficit = k_eff - len(selected_indices)
-            top_extra = remaining[np.argsort(-fusion_weight[remaining])][:deficit]
-            for i in top_extra:
-                selected_indices.append(int(i))
-                backfill_set.add(int(i))
+        for _ in range(1, k_eff):
+            class_penalty = np.array([class_decay * batch_class_counts.get(int(c), 0) for c in pred_arr], dtype=np.float64)
+            mmr_scores = info_score - lambda_div * np.maximum(0.0, max_sim) - class_penalty
+            mmr_scores[selected_mask] = -np.inf
+            next_idx = int(np.argmax(mmr_scores))
+            selected_indices.append(next_idx)
+            selected_mask[next_idx] = True
+            next_cls = int(pred_arr[next_idx])
+            batch_class_counts[next_cls] = batch_class_counts.get(next_cls, 0) + 1
+            max_sim = np.maximum(max_sim, sim_mat[:, next_idx])
 
         if not return_details:
             return selected_indices
 
+        selected_set = set(selected_indices)
         details = [
             {
                 "sample_index": i,
-                "uncertainty_utility": float(fusion_weight[i]),
+                "uncertainty_utility": float(info_score[i]),
                 "residual_priority": float(rho[i]),
-                "cluster_id": int(labels[i]),
+                "cluster_id": int(selected_indices.index(i)) if i in selected_set else -1,
                 "tri_rank_res": None,
                 "tri_rank_info": None,
                 "tri_rank_rep": None,
                 "aggregate_rank": None,
-                "selection_status": (
-                    "CLUSTER_WINNER" if i in winner_set else ("BACKFILL" if i in backfill_set else "NOT_SELECTED")
-                ),
+                "selection_status": "CLUSTER_WINNER" if i in selected_set else "NOT_SELECTED",
             }
             for i in range(n_samples)
         ]

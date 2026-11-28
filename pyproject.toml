@@ -22,6 +22,7 @@ dependencies = [
     "open-clip-torch>=3.3.0",
     "openai-clip>=1.0.1",
     "opencv-python>=5.0.0.93",
+    "optuna>=5.1.0",
     "orjson>=3.11.9",
     "paddleocr>=3.7.0",
     "paddlepaddle>=3.2.2",

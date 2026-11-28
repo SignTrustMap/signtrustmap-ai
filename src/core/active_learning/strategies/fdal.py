@@ -34,7 +34,7 @@ class FDALSelector:
         margin: float = 0.01,
         device: Optional[Union[str, torch.device]] = None,
         random_seed: int = 42,
-        batch_size: int = 64,
+        batch_size: int = 16,
     ) -> None:
         self.eta = float(eta)
         self.learning_rate = float(learning_rate)

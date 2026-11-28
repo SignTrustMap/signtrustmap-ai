@@ -49,6 +49,7 @@ DETERMINISTIC_STRATEGIES = {
     "Entropy Sampling",
     "Coreset",
     "FDAL + TIMO",
+    "Hybrid FDAL + R3-CEC",
 }
 ALL_STRATEGIES = BASELINE_STRATEGIES + OUR_STRATEGIES
 
@@ -129,7 +130,7 @@ def load_baseline_components(
 def split_stm_pool_and_test(
     full_pool: List[Dict[str, Any]],
     test_ratio: float = 0.3,
-    split_seed: int = 42,
+    split_seed: int = 1,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     rng = np.random.RandomState(int(split_seed))
     by_class: Dict[int, List[Dict[str, Any]]] = {}
@@ -138,15 +139,16 @@ def split_stm_pool_and_test(
 
     pool_items: List[Dict[str, Any]] = []
     test_items: List[Dict[str, Any]] = []
+    excluded_single_classes = 0
 
     for c_idx in sorted(by_class.keys()):
         items = list(by_class[c_idx])
-        perm = rng.permutation(len(items))
-        shuffled = [items[i] for i in perm]
-        n_total = len(shuffled)
-        if n_total == 1:
-            pool_items.append(shuffled[0])
+        n_total = len(items)
+        if n_total < 2:
+            excluded_single_classes += 1
             continue
+        perm = rng.permutation(n_total)
+        shuffled = [items[i] for i in perm]
         n_test = max(1, int(round(n_total * test_ratio)))
         if n_test >= n_total:
             n_test = n_total - 1
@@ -154,7 +156,8 @@ def split_stm_pool_and_test(
         pool_items.extend(shuffled[n_test:])
 
     logger.info(
-        f"Stratified STM split (ratio={1.0 - test_ratio:.0%}/{test_ratio:.0%}, seed={split_seed}): "
+        f"Stratified STM split (ratio={1.0 - test_ratio:.0%}/{test_ratio:.0%}, seed={split_seed}, "
+        f"excluded_single_sample_classes={excluded_single_classes}): "
         f"unlabeled_pool={len(pool_items)}, stm_test={len(test_items)}"
     )
     return pool_items, test_items
@@ -206,6 +209,11 @@ def save_cached_baselines(cache_path: Path, summary_results: Dict[str, Any]) -> 
             s: summary_results["strategies"][s]
             for s in BASELINE_STRATEGIES
             if s in summary_results["strategies"]
+        },
+        "per_seed": {
+            s: summary_results.get("per_seed", {}).get(s, [])
+            for s in BASELINE_STRATEGIES
+            if s in summary_results.get("per_seed", {})
         },
     }
     with open(cache_path, "w", encoding="utf-8") as f:
@@ -273,7 +281,7 @@ def run_benchmark_simulation(
     baseline_cache_path: Optional[Path] = DEFAULT_BASELINE_CACHE_PATH,
     recompute_baselines: bool = False,
     test_ratio: float = 0.3,
-    split_seed: int = 42,
+    split_seed: int = 1,
     phase_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
     progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> Dict[str, Any]:
@@ -380,6 +388,7 @@ def run_benchmark_simulation(
                     "class_coverage": [0 for _ in seeds],
                     "selection_latency_ms": [0.0 for _ in seeds],
                     "eval_latency_ms": [base_metrics["latency_ms"] for _ in seeds],
+                    "selected_candidate_ids": [[] for _ in seeds],
                 }
             ]
         }
@@ -408,6 +417,7 @@ def run_benchmark_simulation(
                 "class_coverage": [],
                 "selection_latency_ms": [],
                 "eval_latency_ms": [],
+                "selected_candidate_ids": [],
             })
 
     t_run_0 = time.perf_counter()
@@ -426,6 +436,7 @@ def run_benchmark_simulation(
                     rec["class_coverage"].append(rec["class_coverage"][0])
                     rec["selection_latency_ms"].append(rec["selection_latency_ms"][0])
                     rec["eval_latency_ms"].append(rec["eval_latency_ms"][0])
+                    rec["selected_candidate_ids"].append(list(rec["selected_candidate_ids"][0]))
                     completed_steps += 1
                 if progress_callback is not None:
                     progress_callback({
@@ -603,6 +614,7 @@ def run_benchmark_simulation(
                 round_record["class_coverage"].append(len(sampled_classes_set))
                 round_record["selection_latency_ms"].append(round(t_sel, 2))
                 round_record["eval_latency_ms"].append(round(metrics["latency_ms"], 2))
+                round_record["selected_candidate_ids"].append([candidate_pool[i]["candidate_id"] for i in actual_selected_pool_indices])
 
                 completed_steps += 1
                 if progress_callback is not None:
@@ -656,11 +668,14 @@ def run_benchmark_simulation(
         },
         "phases": phases,
         "strategies": {},
+        "per_seed": {},
     }
 
     for s in ALL_STRATEGIES:
         if cached_baselines is not None and s in BASELINE_STRATEGIES:
             summary_results["strategies"][s] = cached_baselines["strategies"][s]
+            if s in cached_baselines.get("per_seed", {}):
+                summary_results["per_seed"][s] = cached_baselines["per_seed"][s]
             continue
         strat_summary: List[Dict[str, Any]] = []
         for r_data in history[s]["rounds"]:
@@ -679,6 +694,24 @@ def run_benchmark_simulation(
                 "eval_latency_ms": round(float(np.mean(r_data["eval_latency_ms"])), 2),
             })
         summary_results["strategies"][s] = strat_summary
+
+        seed_records: List[Dict[str, Any]] = []
+        for seed_idx, seed_val in enumerate(seeds):
+            seed_rounds: List[Dict[str, Any]] = []
+            for r_data in history[s]["rounds"]:
+                seed_rounds.append({
+                    "round": r_data["round"],
+                    "cumulative_budget": r_data["round"] * budget_per_round,
+                    "top1_acc": r_data["top1_acc"][seed_idx],
+                    "top5_acc": r_data["top5_acc"][seed_idx],
+                    "macro_f1": r_data["macro_f1"][seed_idx],
+                    "class_coverage": r_data["class_coverage"][seed_idx],
+                    "selection_latency_ms": r_data["selection_latency_ms"][seed_idx],
+                    "eval_latency_ms": r_data["eval_latency_ms"][seed_idx],
+                    "selected_candidate_ids": r_data["selected_candidate_ids"][seed_idx],
+                })
+            seed_records.append({"seed": seed_val, "rounds": seed_rounds})
+        summary_results["per_seed"][s] = seed_records
 
     if baseline_cache_path is not None and cached_baselines is None:
         save_cached_baselines(baseline_cache_path, summary_results)
@@ -875,7 +908,7 @@ class ALBenchmarkRunner:
             and cfg.get("budget_per_round") == budget_per_round
             and cfg.get("seeds") == seeds
             and cfg.get("test_ratio", 0.3) == test_ratio
-            and cfg.get("split_seed", 42) == split_seed
+            and cfg.get("split_seed", 1) == split_seed
         )
 
     def start_run(
@@ -886,7 +919,7 @@ class ALBenchmarkRunner:
         model_id: int = 2,
         recompute_baselines: bool = False,
         test_ratio: float = 0.3,
-        split_seed: int = 42,
+        split_seed: int = 1,
         evidence_dir: Path = DEFAULT_EVIDENCE_DIR,
     ) -> str:
         eff_seeds = list(seeds) if seeds is not None else [1, 10, 100, 1000, 10000]

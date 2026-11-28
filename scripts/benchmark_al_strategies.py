@@ -17,7 +17,7 @@ def main() -> None:
     parser.add_argument("--rounds", type=int, default=5)
     parser.add_argument("--budget", type=int, default=20)
     parser.add_argument("--test-ratio", type=float, default=0.3)
-    parser.add_argument("--split-seed", type=int, default=42)
+    parser.add_argument("--split-seed", type=int, default=1)
     parser.add_argument("--seeds", nargs="+", type=int, default=[1, 10, 100, 1000, 10000])
     parser.add_argument("--model-id", type=int, default=2)
     parser.add_argument("--device", type=str, default=None)

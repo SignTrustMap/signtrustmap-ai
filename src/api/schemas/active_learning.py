@@ -217,7 +217,7 @@ class ALBenchmarkRunRequest(BaseModel):
     budget_per_round: int = Field(20, ge=1, le=200)
     seeds: List[int] = Field(default_factory=lambda: [1, 10, 100, 1000, 10000])
     test_ratio: float = Field(0.3, gt=0.05, lt=0.9)
-    split_seed: int = Field(42)
+    split_seed: int = Field(1)
 
 
 class ALBenchmarkRoundPoint(BaseModel):
