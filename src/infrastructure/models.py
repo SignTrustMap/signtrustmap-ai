@@ -32,6 +32,7 @@ class ModelVersion(Base):
     version_tag = Column(String(50), nullable=False)
     is_active = Column(Boolean, nullable=False, default=False)
     note = Column(Text, nullable=True)
+    phases = Column(JSONB, nullable=True)
     created_at = Column(
         DateTime(timezone=True),
         nullable=False,

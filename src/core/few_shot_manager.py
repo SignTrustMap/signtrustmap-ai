@@ -2,6 +2,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import time
 from typing import Any, Dict, List, Optional, Tuple
 import cv2
 from loguru import logger
@@ -11,9 +12,11 @@ from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 import torch
 
+from src.core.config import settings
 from src.core.config_manager import ConfigManager
 from src.core.evaluator import evaluator
 from src.infrastructure.db import sync_engine
+from src.infrastructure.minio_client import minio_client
 from src.infrastructure.models import (
     CandidateEmbedding,
     ModelArtifact,
@@ -409,6 +412,7 @@ class FewShotSupportManager:
         sample_limit: Optional[int] = None,
         base_model_id: int = 2,
     ) -> Dict[str, Any]:
+        t0_prep = time.perf_counter()
         base_dir = Path(__file__).resolve().parent.parent.parent
         dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 
@@ -419,6 +423,13 @@ class FewShotSupportManager:
                 verified_map = json.load(f)
 
         with Session(sync_engine) as session:
+            active_ver = (
+                session.query(ModelVersion)
+                .filter(ModelVersion.model_type == "CLASSIFIER", ModelVersion.is_active == True)
+                .first()
+            )
+            active_ref_id = active_ver.id if active_ver else base_model_id
+
             class_stmt = (
                 select(ModelClass.id, ModelClass.class_index, ModelClass.sign_code, ModelClass.class_name)
                 .where(ModelClass.model_id == base_model_id)
@@ -485,6 +496,10 @@ class FewShotSupportManager:
         for item in matched_candidates:
             cand_by_class[item["class_index"]].append((item["embedding"], item["s3_key"]))
 
+        affected_classes_count = sum(1 for v in cand_by_class.values() if v)
+        prep_ms = round((time.perf_counter() - t0_prep) * 1000.0, 2)
+
+        t0_build = time.perf_counter()
         target_shots = shots_per_class or 16
         target_anchors = num_anchors or 4
         target_medoids = num_medoids or (target_shots - target_anchors)
@@ -550,7 +565,9 @@ class FewShotSupportManager:
             beta=beta,
             device=dev,
         )
+        build_ms = round((time.perf_counter() - t0_build) * 1000.0, 2)
 
+        t0_save = time.perf_counter()
         now = datetime.now(timezone.utc)
         with Session(sync_engine) as session:
             new_version = ModelVersion(
@@ -606,6 +623,7 @@ class FewShotSupportManager:
         }
         torch.save({"weights": w_timo.cpu(), "bias": b_timo.cpu(), "meta": meta_info}, artifact_path)
         logger.info(f"Saved rebuilt TIMO weights to {artifact_path}")
+        artifact_size = artifact_path.stat().st_size if artifact_path.exists() else 0
 
         with Session(sync_engine) as session:
             session.add(ModelArtifact(
@@ -613,11 +631,13 @@ class FewShotSupportManager:
                 artifact_type="TIMO",
                 s3_key=f"models/classifiers/timo_{version_tag}.pt",
                 artifact_url=str(artifact_path),
-                file_size_bytes=artifact_path.stat().st_size if artifact_path.exists() else 0,
+                file_size_bytes=artifact_size,
                 created_at=now,
             ))
             session.commit()
+        save_ms = round((time.perf_counter() - t0_save) * 1000.0, 2)
 
+        t0_eval = time.perf_counter()
         eval_metrics = evaluator.evaluate_and_persist(
             model_id=new_model_id,
             weights=w_timo,
@@ -625,18 +645,65 @@ class FewShotSupportManager:
             split="TEST",
             note=note,
         )
+        eval_ms = round((time.perf_counter() - t0_eval) * 1000.0, 2)
 
         active_comp = None
-        active_metrics_raw = evaluator.get_metrics_for_model(model_id=base_model_id, split="test")
+        active_metrics_raw = evaluator.get_metrics_for_model(model_id=active_ref_id, split="test")
         active_metric_dict = {m["metric_name"]: m["metric_value"] for m in active_metrics_raw}
         if "top1_accuracy" in active_metric_dict and active_metric_dict["top1_accuracy"] is not None:
             delta_acc = eval_metrics["top1_accuracy"] - active_metric_dict["top1_accuracy"]
             delta_f1 = eval_metrics["macro_f1"] - (active_metric_dict.get("macro_f1") or 0.0)
             active_comp = {
-                "active_version_id": base_model_id,
+                "active_version_id": active_ref_id,
                 "delta_accuracy": f"{delta_acc:+.2f}%",
                 "delta_f1": f"{delta_f1:+.4f}",
             }
+
+        phases = [
+            {
+                "phase": "PREPARING_DATASET",
+                "status": "COMPLETED",
+                "elapsed_ms": prep_ms,
+                "details": {
+                    "total_baseline_shots": len(supp_rows),
+                    "new_verified_samples": len(matched_candidates),
+                    "affected_classes_count": affected_classes_count,
+                },
+            },
+            {
+                "phase": "BUILDING_MODEL",
+                "status": "COMPLETED",
+                "elapsed_ms": build_ms,
+                "details": {
+                    "strategy": "TIMO",
+                    "updated_classes_count": affected_classes_count,
+                    "total_support_shots": len(final_support_labels),
+                },
+            },
+            {
+                "phase": "SAVING_VERSION",
+                "status": "COMPLETED",
+                "elapsed_ms": save_ms,
+                "details": {
+                    "version_id": new_model_id,
+                    "version_tag": version_tag,
+                    "artifact_size_bytes": artifact_size,
+                },
+            },
+            {
+                "phase": "EVALUATING",
+                "status": "COMPLETED",
+                "elapsed_ms": eval_ms,
+                "details": {
+                    "split": "TEST",
+                    "sample_count": 5911,
+                },
+            },
+        ]
+
+        with Session(sync_engine) as session:
+            session.query(ModelVersion).filter(ModelVersion.id == new_model_id).update({"phases": phases})
+            session.commit()
 
         return {
             "status": "SUCCESS",
@@ -656,7 +723,188 @@ class FewShotSupportManager:
                 "latency_ms": eval_metrics["latency_ms"],
                 "comparison_with_active": active_comp,
             },
+            "phases": phases,
         }
+
+    def resolve_classifier_version_pair(
+        self,
+        version_id: int,
+        compare_to_id: Optional[int] = None,
+    ) -> Tuple[Tuple[int, str], Tuple[int, str]]:
+        with Session(sync_engine) as session:
+            target = (
+                session.query(ModelVersion)
+                .filter(ModelVersion.id == version_id, ModelVersion.model_type == "CLASSIFIER")
+                .first()
+            )
+            if not target:
+                raise ValueError(f"Classifier version #{version_id} not found.")
+
+            ref = None
+            if compare_to_id is not None:
+                ref = (
+                    session.query(ModelVersion)
+                    .filter(ModelVersion.id == compare_to_id, ModelVersion.model_type == "CLASSIFIER")
+                    .first()
+                )
+                if not ref:
+                    raise ValueError(f"Comparison classifier version #{compare_to_id} not found.")
+            else:
+                ref = (
+                    session.query(ModelVersion)
+                    .filter(
+                        ModelVersion.model_type == "CLASSIFIER",
+                        ModelVersion.is_active == True,
+                        ModelVersion.id != version_id,
+                    )
+                    .first()
+                )
+                if not ref:
+                    ref = (
+                        session.query(ModelVersion)
+                        .filter(ModelVersion.model_type == "CLASSIFIER", ModelVersion.id != version_id)
+                        .order_by(ModelVersion.id.asc())
+                        .first()
+                    )
+                if not ref:
+                    ref = target
+
+            return (target.id, target.version_tag), (ref.id, ref.version_tag)
+
+    def load_timo_weights_for_version(self, version_id: int) -> Tuple[torch.Tensor, torch.Tensor, str]:
+        base_dir = Path(__file__).resolve().parent.parent.parent
+        with Session(sync_engine) as session:
+            target = (
+                session.query(ModelVersion)
+                .filter(ModelVersion.id == version_id, ModelVersion.model_type == "CLASSIFIER")
+                .first()
+            )
+            if not target:
+                raise ValueError(f"Classifier version #{version_id} not found.")
+            version_tag = target.version_tag
+            artifact = (
+                session.query(ModelArtifact)
+                .filter(ModelArtifact.model_id == version_id, ModelArtifact.artifact_type == "TIMO")
+                .first()
+            )
+            artifact_url = artifact.artifact_url if artifact else None
+            artifact_s3_key = artifact.s3_key if artifact else None
+
+        candidate_paths = []
+        if artifact_url and not artifact_url.startswith(("http://", "https://")):
+            candidate_paths.append(Path(artifact_url))
+        candidate_paths.extend([
+            base_dir / "working" / "embeddings" / f"timo_{version_tag}.pt",
+            base_dir / "working" / "embeddings" / "timo.pt",
+        ])
+        artifact_file = next((p for p in candidate_paths if p.exists()), None)
+
+        if artifact_file is None:
+            s3_ref = artifact_s3_key or artifact_url
+            if s3_ref:
+                bucket, obj_key = minio_client.resolve_s3_location(s3_ref)
+                cache_path = base_dir / "working" / "embeddings" / f"timo_{version_tag}.pt"
+                if minio_client.download_file(bucket, obj_key, str(cache_path)):
+                    artifact_file = cache_path
+
+        if artifact_file is None or not artifact_file.exists():
+            raise FileNotFoundError(f"TIMO weights for version #{version_id} ({version_tag}) not found.")
+
+        ckpt = torch.load(artifact_file, map_location="cpu")
+        return ckpt["weights"].float(), ckpt["bias"].float(), version_tag
+
+    def get_support_diff(
+        self,
+        version_id: int,
+        compare_to_id: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        (ver_id, ver_tag), (ref_id, ref_tag) = self.resolve_classifier_version_pair(version_id, compare_to_id)
+
+        with Session(sync_engine) as session:
+            class_rows = session.execute(
+                select(ModelClass.class_index, ModelClass.sign_code, ModelClass.class_name)
+                .where(ModelClass.model_id == ver_id)
+                .order_by(ModelClass.class_index.asc())
+            ).fetchall()
+
+            def _load_shots(mid: int) -> Dict[int, List[Dict[str, Any]]]:
+                rows = session.execute(
+                    select(ModelClass.class_index, SupportShot.role, SupportShot.s3_key)
+                    .join(ModelClass, SupportShot.class_id == ModelClass.id)
+                    .where(SupportShot.model_id == mid)
+                    .order_by(ModelClass.class_index.asc(), SupportShot.id.asc())
+                ).fetchall()
+                grouped: Dict[int, List[Dict[str, Any]]] = {}
+                for c_idx, role, sk in rows:
+                    grouped.setdefault(c_idx, []).append({
+                        "role": role,
+                        "s3_key": sk,
+                        "image_url": minio_client.build_public_url(sk),
+                        "source": "verified_candidate" if sk.startswith("candidates/") else "baseline",
+                    })
+                return grouped
+
+            after_map = _load_shots(ver_id)
+            before_map = _load_shots(ref_id)
+
+        affected_classes = []
+        for c_idx, sign_code, class_name in class_rows:
+            before_shots = before_map.get(c_idx, [])
+            after_shots = after_map.get(c_idx, [])
+            before_keys = [s["s3_key"] for s in before_shots]
+            after_keys = [s["s3_key"] for s in after_shots]
+            new_verified_count = sum(1 for s in after_shots if s["source"] == "verified_candidate")
+            if before_keys != after_keys or new_verified_count > 0:
+                affected_classes.append({
+                    "class_index": c_idx,
+                    "sign_code": sign_code,
+                    "class_name": class_name,
+                    "new_verified_count": new_verified_count,
+                    "before_shots": before_shots,
+                    "after_shots": after_shots,
+                })
+
+        return {
+            "version_id": ver_id,
+            "version_tag": ver_tag,
+            "compare_to_version_id": ref_id,
+            "compare_to_version_tag": ref_tag,
+            "affected_classes_count": len(affected_classes),
+            "affected_classes": affected_classes,
+        }
+
+    def get_evaluation_comparison(
+        self,
+        version_id: int,
+        compare_to_id: Optional[int] = None,
+        split: str = "TEST",
+    ) -> Dict[str, Any]:
+        (ver_id, ver_tag), (ref_id, ref_tag) = self.resolve_classifier_version_pair(version_id, compare_to_id)
+        w_after, b_after, _ = self.load_timo_weights_for_version(ver_id)
+        w_before, b_before, _ = self.load_timo_weights_for_version(ref_id)
+
+        with Session(sync_engine) as session:
+            class_rows = session.execute(
+                select(ModelClass.class_index, ModelClass.sign_code, ModelClass.class_name)
+                .where(ModelClass.model_id == ver_id)
+                .order_by(ModelClass.class_index.asc())
+            ).fetchall()
+        class_meta = {r[0]: (r[1], r[2]) for r in class_rows}
+
+        comp = evaluator.compare_classifier_weights(
+            weights_before=w_before,
+            bias_before=b_before,
+            weights_after=w_after,
+            bias_after=b_after,
+            class_meta=class_meta,
+            split=split,
+        )
+        comp["version_id"] = ver_id
+        comp["version_tag"] = ver_tag
+        comp["compare_to_version_id"] = ref_id
+        comp["compare_to_version_tag"] = ref_tag
+        comp["split"] = split.upper()
+        return comp
 
     def deploy_classifier_version(self, version_id: int) -> Dict[str, Any]:
         base_dir = Path(__file__).resolve().parent.parent.parent

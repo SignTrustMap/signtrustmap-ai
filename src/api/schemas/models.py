@@ -111,6 +111,13 @@ class ModelListResponse(BaseModel):
     detectors: List[DetectorFileInfo] = Field(default_factory=list, description="List of detector models")
     classifiers: List[ClassifierFileInfo] = Field(default_factory=list, description="List of classifier models")
 
+class RebuildPhaseItem(BaseModel):
+    phase: str = Field(..., description="Pipeline phase identifier", examples=["BUILDING_MODEL"])
+    status: str = Field("COMPLETED", description="Phase execution status", examples=["COMPLETED"])
+    elapsed_ms: float = Field(..., description="Actual execution duration in milliseconds", examples=[142.5])
+    details: dict = Field(default_factory=dict, description="Phase-specific execution metadata")
+
+
 class ModelVersionItem(BaseModel):
     id: int = Field(..., description="Primary key identifier of the model version in database", examples=[2])
     model_type: str = Field(..., description="Type of the model: CLASSIFIER or DETECTOR", examples=["CLASSIFIER"])
@@ -118,6 +125,7 @@ class ModelVersionItem(BaseModel):
     is_active: bool = Field(False, description="Whether this version is currently deployed and active")
     note: Optional[str] = Field(None, description="Descriptive audit note or training details", examples=["Auto-rebuild with verified samples"])
     created_at: Optional[str] = Field(None, description="ISO 8601 creation timestamp", examples=["2026-11-15T14:00:00Z"])
+    phases: List[RebuildPhaseItem] = Field(default_factory=list, description="Recorded rebuild pipeline phases")
 
 
 class ModelVersionSyncRequest(BaseModel):
@@ -247,6 +255,103 @@ class ClassifierRebuildResponse(BaseModel):
     message: str = Field(..., description="Human-readable execution summary message", examples=["Classifier rebuilt and evaluated successfully."])
     new_model: dict = Field(..., description="Metadata dictionary of the newly created model version")
     evaluation_metrics: EvaluationMetricsDetail = Field(..., description="Automated evaluation metrics computed on the test set")
+    phases: List[RebuildPhaseItem] = Field(default_factory=list, description="Execution timeline and actual metrics per pipeline phase")
+
+
+class SupportShotItem(BaseModel):
+    role: str = Field(..., description="Support shot role (ANCHOR or MEDOID)", examples=["MEDOID"])
+    s3_key: str = Field(..., description="Object storage key", examples=["candidates/e9f05069-16a1-5acb-949d-43558f021221.jpg"])
+    image_url: str = Field(..., description="Public image URL", examples=["https://s3.signmap.site/stm-sign-crops/candidates/e9f05069-16a1-5acb-949d-43558f021221.jpg"])
+    source: str = Field(..., description="Origin of shot (baseline or verified_candidate)", examples=["verified_candidate"])
+
+
+class ClassSupportDiffItem(BaseModel):
+    class_index: int
+    sign_code: str
+    class_name: str
+    new_verified_count: int = 0
+    before_shots: List[SupportShotItem] = Field(default_factory=list)
+    after_shots: List[SupportShotItem] = Field(default_factory=list)
+
+
+class ClassifierSupportDiffResponse(BaseModel):
+    version_id: int
+    version_tag: str
+    compare_to_version_id: int
+    compare_to_version_tag: str
+    affected_classes_count: int
+    affected_classes: List[ClassSupportDiffItem] = Field(default_factory=list)
+
+
+class ClassEvaluationDeltaItem(BaseModel):
+    class_index: int
+    sign_code: str
+    class_name: str
+    test_sample_count: int
+    before_acc: float
+    after_acc: float
+    delta_acc: float
+    before_f1: float
+    after_f1: float
+    delta_f1: float
+
+
+class ConfusionDiffItem(BaseModel):
+    true_class_index: int
+    true_sign_code: str
+    pred_class_index: int
+    pred_sign_code: str
+    before_count: int
+    after_count: int
+    delta_count: int
+
+
+class ClassifierEvaluationBreakdownResponse(BaseModel):
+    version_id: int
+    version_tag: str
+    compare_to_version_id: int
+    compare_to_version_tag: str
+    split: str = "TEST"
+    sample_count: int
+    overall: dict = Field(default_factory=dict)
+    class_deltas: List[ClassEvaluationDeltaItem] = Field(default_factory=list)
+    confusion_diffs: List[ConfusionDiffItem] = Field(default_factory=list)
+
+
+class EvaluationSamplePrediction(BaseModel):
+    class_index: int
+    sign_code: str
+    class_name: str
+    confidence: float
+    is_correct: bool
+
+
+class EvaluationSampleDiffItem(BaseModel):
+    eval_id: int
+    s3_key: Optional[str] = None
+    image_url: Optional[str] = None
+    change_type: str = Field(..., description="improved, regressed, or unchanged")
+    true_class: dict
+    before: EvaluationSamplePrediction
+    after: EvaluationSamplePrediction
+
+
+class EvaluationSampleDiffSummary(BaseModel):
+    total_samples: int
+    improved_count: int
+    regressed_count: int
+    unchanged_count: int
+    filtered_count: int
+
+
+class ClassifierEvaluationSamplesResponse(BaseModel):
+    version_id: int
+    version_tag: str
+    compare_to_version_id: int
+    compare_to_version_tag: str
+    split: str = "TEST"
+    summary: EvaluationSampleDiffSummary
+    items: List[EvaluationSampleDiffItem] = Field(default_factory=list)
 
 
 class ModelMetricItem(BaseModel):
@@ -261,6 +366,7 @@ class ModelEvaluationResponse(BaseModel):
     is_active: bool = Field(..., description="Whether this version is currently deployed in production", examples=[False])
     created_at: Optional[str] = Field(None, description="Timestamp when evaluation was executed", examples=["2026-11-15T14:30:00Z"])
     metrics: List[ModelMetricItem] = Field(default_factory=list, description="List of recorded evaluation metric key-value items")
+    phases: List[RebuildPhaseItem] = Field(default_factory=list, description="Recorded rebuild pipeline phases")
 
 
 class ModelDeployResponse(BaseModel):

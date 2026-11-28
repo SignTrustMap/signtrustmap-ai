@@ -1,12 +1,15 @@
 from typing import List, Optional
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from loguru import logger
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.api.schemas.models import (
+    ClassifierEvaluationBreakdownResponse,
+    ClassifierEvaluationSamplesResponse,
     ClassifierRebuildRequest,
     ClassifierRebuildResponse,
+    ClassifierSupportDiffResponse,
     ModelDeployResponse,
     ModelEvaluationResponse,
     ModelMetricItem,
@@ -63,6 +66,7 @@ async def list_classifier_versions(db: AsyncSession = Depends(get_async_db)):
             is_active=r.is_active,
             note=r.note,
             created_at=r.created_at.isoformat() if r.created_at else None,
+            phases=r.phases or [],
         )
         for r in records
     ]
@@ -105,7 +109,106 @@ async def get_classifier_evaluation(version_id: int, db: AsyncSession = Depends(
         is_active=version.is_active,
         created_at=version.created_at.isoformat() if version.created_at else None,
         metrics=metric_items,
+        phases=version.phases or [],
     )
+
+
+@router.get("/versions/{version_id}/support-diff", response_model=ClassifierSupportDiffResponse)
+async def get_classifier_support_diff(
+    version_id: int,
+    compare_to: Optional[int] = Query(None, description="Reference classifier version ID (defaults to active version)"),
+):
+    try:
+        res = few_shot_manager.get_support_diff(version_id=version_id, compare_to_id=compare_to)
+        return ClassifierSupportDiffResponse(**res)
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
+    except Exception as e:
+        logger.error(f"Support diff failed for version #{version_id}: {e}")
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e))
+
+
+@router.get("/versions/{version_id}/evaluation/breakdown", response_model=ClassifierEvaluationBreakdownResponse)
+async def get_classifier_evaluation_breakdown(
+    version_id: int,
+    compare_to: Optional[int] = Query(None, description="Reference classifier version ID (defaults to active version)"),
+    split: str = Query("TEST", description="Evaluation split (TEST or VAL)"),
+):
+    try:
+        comp = few_shot_manager.get_evaluation_comparison(
+            version_id=version_id,
+            compare_to_id=compare_to,
+            split=split,
+        )
+        return ClassifierEvaluationBreakdownResponse(
+            version_id=comp["version_id"],
+            version_tag=comp["version_tag"],
+            compare_to_version_id=comp["compare_to_version_id"],
+            compare_to_version_tag=comp["compare_to_version_tag"],
+            split=comp["split"],
+            sample_count=comp["sample_count"],
+            overall=comp["overall"],
+            class_deltas=comp["class_deltas"],
+            confusion_diffs=comp["confusion_diffs"],
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
+    except Exception as e:
+        logger.error(f"Evaluation breakdown failed for version #{version_id}: {e}")
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e))
+
+
+@router.get("/versions/{version_id}/evaluation/samples", response_model=ClassifierEvaluationSamplesResponse)
+async def get_classifier_evaluation_samples(
+    version_id: int,
+    compare_to: Optional[int] = Query(None, description="Reference classifier version ID (defaults to active version)"),
+    split: str = Query("TEST", description="Evaluation split (TEST or VAL)"),
+    change_type: str = Query("all", description="Filter: all, improved, regressed, or unchanged"),
+    true_class_index: Optional[int] = Query(None, description="Filter by ground-truth class index"),
+    pred_class_index: Optional[int] = Query(None, description="Filter by predicted class index (before or after)"),
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+):
+    try:
+        comp = few_shot_manager.get_evaluation_comparison(
+            version_id=version_id,
+            compare_to_id=compare_to,
+            split=split,
+        )
+        items = comp["sample_diffs"]
+        if change_type != "all":
+            items = [x for x in items if x["change_type"] == change_type]
+        if true_class_index is not None:
+            items = [x for x in items if x["true_class"]["class_index"] == true_class_index]
+        if pred_class_index is not None:
+            items = [
+                x for x in items
+                if x["before"]["class_index"] == pred_class_index or x["after"]["class_index"] == pred_class_index
+            ]
+
+        filtered_count = len(items)
+        paged_items = items[offset : offset + limit]
+        summary = dict(comp["summary"])
+        summary["filtered_count"] = filtered_count
+
+        return ClassifierEvaluationSamplesResponse(
+            version_id=comp["version_id"],
+            version_tag=comp["version_tag"],
+            compare_to_version_id=comp["compare_to_version_id"],
+            compare_to_version_tag=comp["compare_to_version_tag"],
+            split=comp["split"],
+            summary=summary,
+            items=paged_items,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
+    except Exception as e:
+        logger.error(f"Evaluation samples failed for version #{version_id}: {e}")
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e))
 
 
 @router.post("/versions/{version_id}/deploy", response_model=ModelDeployResponse)
