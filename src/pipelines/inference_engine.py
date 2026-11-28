@@ -18,8 +18,7 @@ class SubmissionInferenceEngine:
         self._inference_lock = threading.Lock()
 
     def process(self, submission_id: str, media_objects: Iterable[dict]) -> dict:
-        with self._inference_lock:
-            return self._process(submission_id, media_objects)
+        return self._process(submission_id, media_objects)
 
     def _process(self, submission_id: str, media_objects: Iterable[dict]) -> dict:
         objects = list(media_objects)
@@ -38,14 +37,17 @@ class SubmissionInferenceEngine:
                     f"Unable to download {primary['bucket']}/{primary['object_key']}"
                 )
 
-            detector = model_manager.get_detector()
-            classifier = model_manager.get_classifier()
+            with self._inference_lock:
+                detector = model_manager.get_detector()
+                classifier = model_manager.get_classifier()
+
             common = {
                 "submission_id": submission_id,
                 "detector": detector,
                 "classifier": classifier,
                 "conf": config_manager.detector_conf_thresh,
                 "device": config_manager.cuda_device,
+                "inference_lock": self._inference_lock,
             }
             if primary["media_type"] == "IMAGE":
                 result = infer_image(

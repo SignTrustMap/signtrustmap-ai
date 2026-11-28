@@ -33,7 +33,7 @@ class Settings(BaseSettings):
     CLASSIFIER_PROMPT_TEMPLATE: str = "a photo of a {} traffic sign."
     
     HEALTH_CHECK_TIMEOUT: int = 2
-    MODEL_IDLE_TIMEOUT_SECONDS: int = 1800
+    MODEL_IDLE_TIMEOUT_SECONDS: int = 7200
     
     model_config = SettingsConfigDict(
         env_file=".env",

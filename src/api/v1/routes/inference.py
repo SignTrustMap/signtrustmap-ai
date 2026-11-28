@@ -102,99 +102,100 @@ def _perform_early_classification(
                 detail="Downloaded image could not be decoded as a valid image",
             )
 
-        detector = model_manager.get_detector()
-        classifier = model_manager.get_classifier()
+        with inference_engine._inference_lock:
+            detector = model_manager.get_detector()
+            classifier = model_manager.get_classifier()
 
-        detections = []
-        try:
-            detections = detector.detect(
-                tmp_path,
-                conf=0.35,
-                device=config_manager.cuda_device,
-            )
-        except Exception as e:
-            logger.warning(f"Detection step skipped or failed: {e}")
+            detections = []
+            try:
+                detections = detector.detect(
+                    tmp_path,
+                    conf=0.35,
+                    device=config_manager.cuda_device,
+                )
+            except Exception as e:
+                logger.warning(f"Detection step skipped or failed: {e}")
 
-        signs = []
-        best_class_id = None
-        best_class_name = None
-        best_confidence = 0.0
-        best_detect_conf = None
-        best_classify_conf = None
-        best_top1 = None
-        best_top5 = []
-        best_all_predictions = []
+            signs = []
+            best_class_id = None
+            best_class_name = None
+            best_confidence = 0.0
+            best_detect_conf = None
+            best_classify_conf = None
+            best_top1 = None
+            best_top5 = []
+            best_all_predictions = []
 
-        if detections and classifier is not None:
-            crops = [classifier.crop_box(image, item["box_xyxy"]) for item in detections]
-            class_results = classifier.classify_crops_batch(crops)
-            for idx, item in enumerate(detections):
-                c_res = class_results[idx] if idx < len(class_results) else {}
-                top1 = c_res.get("top1")
-                top5 = c_res.get("top5", [])
-                all_predictions = c_res.get("all_predictions", [])
-                cid = (top1.get("class_id") if top1 else None) or c_res.get("class_id", item.get("class_id"))
-                cname = (top1.get("class_name") if top1 else None) or c_res.get("class_name", item.get("class_name"))
-                c_conf = (top1.get("classify_confidence") if top1 else None) or c_res.get("classify_confidence", 0.0)
-                d_conf = item.get("confidence", 0.0)
-                conf = c_conf if c_conf > 0 else d_conf
+            if detections and classifier is not None:
+                crops = [classifier.crop_box(image, item["box_xyxy"]) for item in detections]
+                class_results = classifier.classify_crops_batch(crops)
+                for idx, item in enumerate(detections):
+                    c_res = class_results[idx] if idx < len(class_results) else {}
+                    top1 = c_res.get("top1")
+                    top5 = c_res.get("top5", [])
+                    all_predictions = c_res.get("all_predictions", [])
+                    cid = (top1.get("class_id") if top1 else None) or c_res.get("class_id", item.get("class_id"))
+                    cname = (top1.get("class_name") if top1 else None) or c_res.get("class_name", item.get("class_name"))
+                    c_conf = (top1.get("classify_confidence") if top1 else None) or c_res.get("classify_confidence", 0.0)
+                    d_conf = item.get("confidence", 0.0)
+                    conf = c_conf if c_conf > 0 else d_conf
+
+                    sign_result = {
+                        "track_id": None,
+                        "class_id": cid,
+                        "class_name": cname,
+                        "confidence": conf,
+                        "detect_confidence": d_conf,
+                        "classify_confidence": c_conf,
+                        "top1": top1,
+                        "top5": top5,
+                        "all_predictions": all_predictions,
+                        "box_xyxy": tuple(item["box_xyxy"]),
+                        "best_frame_key": object_key or media_url or "",
+                        "sign_crop_key": object_key or media_url or "",
+                        "frame_index": 0,
+                        "timestamp_seconds": 0.0,
+                    }
+                    signs.append(sign_result)
+
+                    if conf > best_confidence:
+                        best_confidence = conf
+                        best_class_id = cid
+                        best_class_name = cname
+                        best_detect_conf = d_conf
+                        best_classify_conf = c_conf
+                        best_top1 = top1
+                        best_top5 = top5
+                        best_all_predictions = all_predictions
+
+            if not signs and classifier is not None:
+                c_res = classifier.classify_crop(image)
+                best_top1 = c_res.get("top1")
+                best_top5 = c_res.get("top5", [])
+                best_all_predictions = c_res.get("all_predictions", [])
+                best_class_id = (best_top1.get("class_id") if best_top1 else None) or c_res.get("class_id")
+                best_class_name = (best_top1.get("class_name") if best_top1 else None) or c_res.get("class_name")
+                best_classify_conf = (best_top1.get("classify_confidence") if best_top1 else None) or c_res.get("classify_confidence", 0.0)
+                best_confidence = best_classify_conf
+                h, w = image.shape[:2]
 
                 sign_result = {
                     "track_id": None,
-                    "class_id": cid,
-                    "class_name": cname,
-                    "confidence": conf,
-                    "detect_confidence": d_conf,
-                    "classify_confidence": c_conf,
-                    "top1": top1,
-                    "top5": top5,
-                    "all_predictions": all_predictions,
-                    "box_xyxy": tuple(item["box_xyxy"]),
+                    "class_id": best_class_id,
+                    "class_name": best_class_name,
+                    "confidence": best_confidence,
+                    "detect_confidence": 0.0,
+                    "classify_confidence": best_classify_conf,
+                    "top1": best_top1,
+                    "top5": best_top5,
+                    "all_predictions": best_all_predictions,
+                    "box_xyxy": (0.0, 0.0, float(w), float(h)),
                     "best_frame_key": object_key or media_url or "",
                     "sign_crop_key": object_key or media_url or "",
                     "frame_index": 0,
                     "timestamp_seconds": 0.0,
                 }
                 signs.append(sign_result)
-
-                if conf > best_confidence:
-                    best_confidence = conf
-                    best_class_id = cid
-                    best_class_name = cname
-                    best_detect_conf = d_conf
-                    best_classify_conf = c_conf
-                    best_top1 = top1
-                    best_top5 = top5
-                    best_all_predictions = all_predictions
-
-        if not signs and classifier is not None:
-            c_res = classifier.classify_crop(image)
-            best_top1 = c_res.get("top1")
-            best_top5 = c_res.get("top5", [])
-            best_all_predictions = c_res.get("all_predictions", [])
-            best_class_id = (best_top1.get("class_id") if best_top1 else None) or c_res.get("class_id")
-            best_class_name = (best_top1.get("class_name") if best_top1 else None) or c_res.get("class_name")
-            best_classify_conf = (best_top1.get("classify_confidence") if best_top1 else None) or c_res.get("classify_confidence", 0.0)
-            best_confidence = best_classify_conf
-            h, w = image.shape[:2]
-
-            sign_result = {
-                "track_id": None,
-                "class_id": best_class_id,
-                "class_name": best_class_name,
-                "confidence": best_confidence,
-                "detect_confidence": 0.0,
-                "classify_confidence": best_classify_conf,
-                "top1": best_top1,
-                "top5": best_top5,
-                "all_predictions": best_all_predictions,
-                "box_xyxy": (0.0, 0.0, float(w), float(h)),
-                "best_frame_key": object_key or media_url or "",
-                "sign_crop_key": object_key or media_url or "",
-                "frame_index": 0,
-                "timestamp_seconds": 0.0,
-            }
-            signs.append(sign_result)
 
         return {
             "status": "CLASSIFIED" if best_class_id is not None else "UNKNOWN",
