@@ -1,4 +1,4 @@
-from typing import List, Optional
+from typing import Any, List, Optional
 from pydantic import BaseModel, Field
 
 
@@ -111,10 +111,19 @@ class ModelListResponse(BaseModel):
     detectors: List[DetectorFileInfo] = Field(default_factory=list, description="List of detector models")
     classifiers: List[ClassifierFileInfo] = Field(default_factory=list, description="List of classifier models")
 
+class PhaseDetailItem(BaseModel):
+    key: str = Field(..., description="Machine-readable metric key", examples=["new_verified_samples"])
+    label: str = Field(..., description="Human-readable label for UI rendering", examples=["New Verified Samples"])
+    value: Any = Field(..., description="Metric value", examples=[625])
+    unit: Optional[str] = Field(None, description="Optional display unit", examples=["ms"])
+
+
 class RebuildPhaseItem(BaseModel):
     phase: str = Field(..., description="Pipeline phase identifier", examples=["BUILDING_MODEL"])
+    label: str = Field("", description="Human-readable phase title", examples=["Building Model"])
     status: str = Field("COMPLETED", description="Phase execution status", examples=["COMPLETED"])
     elapsed_ms: float = Field(..., description="Actual execution duration in milliseconds", examples=[142.5])
+    items: List[PhaseDetailItem] = Field(default_factory=list, description="Dynamic key-label-value list for direct UI rendering")
     details: dict = Field(default_factory=dict, description="Phase-specific execution metadata")
 
 
@@ -306,6 +315,15 @@ class ConfusionDiffItem(BaseModel):
     delta_count: int
 
 
+class OverallMetricDiffItem(BaseModel):
+    key: str
+    label: str
+    before: float
+    after: float
+    delta: float
+    unit: Optional[str] = None
+
+
 class ClassifierEvaluationBreakdownResponse(BaseModel):
     version_id: int
     version_tag: str
@@ -314,6 +332,7 @@ class ClassifierEvaluationBreakdownResponse(BaseModel):
     split: str = "TEST"
     sample_count: int
     overall: dict = Field(default_factory=dict)
+    overall_items: List[OverallMetricDiffItem] = Field(default_factory=list)
     class_deltas: List[ClassEvaluationDeltaItem] = Field(default_factory=list)
     confusion_diffs: List[ConfusionDiffItem] = Field(default_factory=list)
 

@@ -662,8 +662,14 @@ class FewShotSupportManager:
         phases = [
             {
                 "phase": "PREPARING_DATASET",
+                "label": "Preparing Dataset",
                 "status": "COMPLETED",
                 "elapsed_ms": prep_ms,
+                "items": [
+                    {"key": "total_baseline_shots", "label": "Baseline Shots", "value": len(supp_rows), "unit": "shots"},
+                    {"key": "new_verified_samples", "label": "New Verified Samples", "value": len(matched_candidates), "unit": "samples"},
+                    {"key": "affected_classes_count", "label": "Affected Classes", "value": affected_classes_count, "unit": "classes"},
+                ],
                 "details": {
                     "total_baseline_shots": len(supp_rows),
                     "new_verified_samples": len(matched_candidates),
@@ -672,8 +678,14 @@ class FewShotSupportManager:
             },
             {
                 "phase": "BUILDING_MODEL",
+                "label": "Building Classifier Weights",
                 "status": "COMPLETED",
                 "elapsed_ms": build_ms,
+                "items": [
+                    {"key": "strategy", "label": "Strategy", "value": "TIMO", "unit": None},
+                    {"key": "updated_classes_count", "label": "Updated Classes", "value": affected_classes_count, "unit": "classes"},
+                    {"key": "total_support_shots", "label": "Selected Support Shots", "value": len(final_support_labels), "unit": "shots"},
+                ],
                 "details": {
                     "strategy": "TIMO",
                     "updated_classes_count": affected_classes_count,
@@ -682,8 +694,14 @@ class FewShotSupportManager:
             },
             {
                 "phase": "SAVING_VERSION",
+                "label": "Saving Version & Artifacts",
                 "status": "COMPLETED",
                 "elapsed_ms": save_ms,
+                "items": [
+                    {"key": "version_id", "label": "Version ID", "value": new_model_id, "unit": None},
+                    {"key": "version_tag", "label": "Version Tag", "value": version_tag, "unit": None},
+                    {"key": "artifact_size_bytes", "label": "Artifact Size", "value": round(artifact_size / 1024.0, 1), "unit": "KB"},
+                ],
                 "details": {
                     "version_id": new_model_id,
                     "version_tag": version_tag,
@@ -692,8 +710,13 @@ class FewShotSupportManager:
             },
             {
                 "phase": "EVALUATING",
+                "label": "Evaluating on Test Set",
                 "status": "COMPLETED",
                 "elapsed_ms": eval_ms,
+                "items": [
+                    {"key": "split", "label": "Evaluation Split", "value": "TEST", "unit": None},
+                    {"key": "sample_count", "label": "Test Samples", "value": 5911, "unit": "samples"},
+                ],
                 "details": {
                     "split": "TEST",
                     "sample_count": 5911,

@@ -148,6 +148,7 @@ async def get_classifier_evaluation_breakdown(
             split=comp["split"],
             sample_count=comp["sample_count"],
             overall=comp["overall"],
+            overall_items=comp["overall_items"],
             class_deltas=comp["class_deltas"],
             confusion_diffs=comp["confusion_diffs"],
         )

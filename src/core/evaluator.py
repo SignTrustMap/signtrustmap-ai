@@ -223,6 +223,41 @@ class Evaluator:
                 },
             })
 
+        overall_items = [
+            {
+                "key": "top1_accuracy",
+                "label": "Top-1 Accuracy",
+                "before": metrics_before["top1_accuracy"],
+                "after": metrics_after["top1_accuracy"],
+                "delta": round(metrics_after["top1_accuracy"] - metrics_before["top1_accuracy"], 2),
+                "unit": "%",
+            },
+            {
+                "key": "top5_accuracy",
+                "label": "Top-5 Accuracy",
+                "before": metrics_before["top5_accuracy"],
+                "after": metrics_after["top5_accuracy"],
+                "delta": round(metrics_after["top5_accuracy"] - metrics_before["top5_accuracy"], 2),
+                "unit": "%",
+            },
+            {
+                "key": "macro_f1",
+                "label": "Macro F1",
+                "before": metrics_before["macro_f1"],
+                "after": metrics_after["macro_f1"],
+                "delta": round(metrics_after["macro_f1"] - metrics_before["macro_f1"], 4),
+                "unit": None,
+            },
+            {
+                "key": "latency_ms",
+                "label": "Eval Latency / Sample",
+                "before": metrics_before["latency_ms"],
+                "after": metrics_after["latency_ms"],
+                "delta": round(metrics_after["latency_ms"] - metrics_before["latency_ms"], 4),
+                "unit": "ms",
+            },
+        ]
+
         return {
             "sample_count": n_samples,
             "overall": {
@@ -234,6 +269,7 @@ class Evaluator:
                     "macro_f1": round(metrics_after["macro_f1"] - metrics_before["macro_f1"], 4),
                 },
             },
+            "overall_items": overall_items,
             "class_deltas": class_deltas,
             "confusion_diffs": confusion_diffs,
             "sample_diffs": sample_diffs,
