@@ -8,12 +8,17 @@ from typing import Any, Dict, List, Optional, Tuple
 from loguru import logger
 import numpy as np
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 import torch
 import torch.nn.functional as F
 
+from src.core.active_learning.strategies.coreset import CoresetSelector
+from src.core.active_learning.strategies.entropy import EntropySelector
 from src.core.active_learning.strategies.fdal import FDALSelector
+from src.core.active_learning.strategies.least_confidence import LeastConfidenceSelector
 from src.core.active_learning.strategies.r3_cec import R3CECSelector
+from src.core.active_learning.strategies.random_sampling import RandomSamplingSelector
 from src.core.evaluator import Evaluator
 from src.core.few_shot_manager import few_shot_manager
 from src.infrastructure.db import sync_engine
@@ -91,12 +96,84 @@ def load_baseline_components(model_id: int = 2, device: torch.device = torch.dev
     return keys, labels, text_emb, anchors
 
 
+BASELINE_STRATEGIES = [
+    "Random Sampling",
+    "Least Confidence",
+    "Entropy Sampling",
+    "Coreset",
+]
+OUR_STRATEGIES = [
+    "FDAL + TIMO",
+    "R3-CEC + TIMO",
+    "Hybrid FDAL + R3-CEC",
+]
+DETERMINISTIC_STRATEGIES = {
+    "Least Confidence",
+    "Entropy Sampling",
+    "Coreset",
+    "FDAL + TIMO",
+}
+ALL_STRATEGIES = BASELINE_STRATEGIES + OUR_STRATEGIES
+
+
+def load_cached_baselines(
+    cache_path: Path,
+    rounds: int,
+    budget_per_round: int,
+    seeds: List[int],
+    candidate_pool_size: int,
+) -> Optional[Dict[str, Any]]:
+    if not cache_path.exists():
+        return None
+    try:
+        with open(cache_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        cfg = data.get("config", {})
+        strats = data.get("strategies", {})
+        if (
+            cfg.get("rounds") == rounds
+            and cfg.get("budget_per_round") == budget_per_round
+            and cfg.get("seeds") == seeds
+            and cfg.get("candidate_pool_size") == candidate_pool_size
+            and all(s in strats for s in BASELINE_STRATEGIES)
+        ):
+            logger.info(f"Loaded permanent baseline results from {cache_path}")
+            return data
+        logger.warning(
+            f"Baseline cache {cache_path} config mismatch "
+            f"(cached={cfg}, current rounds={rounds}, budget={budget_per_round}, seeds={seeds}, pool={candidate_pool_size}). Recomputing."
+        )
+        return None
+    except Exception as e:
+        logger.warning(f"Failed to load baseline cache {cache_path}: {e}")
+        return None
+
+
+def save_cached_baselines(cache_path: Path, summary_results: Dict[str, Any]) -> None:
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "saved_at": datetime.now(timezone.utc).isoformat(),
+        "baseline": summary_results["baseline"],
+        "config": summary_results["config"],
+        "strategies": {
+            s: summary_results["strategies"][s]
+            for s in BASELINE_STRATEGIES
+            if s in summary_results["strategies"]
+        },
+    }
+    with open(cache_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2)
+    logger.info(f"Saved permanent baseline results to {cache_path}")
+
+
 def run_benchmark_simulation(
     rounds: int = 5,
     budget_per_round: int = 30,
     seeds: Optional[List[int]] = None,
     model_id: int = 2,
     device_str: Optional[str] = None,
+    baseline_cache_path: Optional[Path] = None,
+    recompute_baselines: bool = False,
 ) -> Dict[str, Any]:
     if seeds is None:
         seeds = [1, 10, 100, 1000, 10000]
@@ -125,12 +202,22 @@ def run_benchmark_simulation(
     base_metrics = evaluator.compute_metrics(logits_base, test_targets, latency_ms=(time.perf_counter() - t0_base) * 1000.0)
     logger.info(f"Baseline Round 0 Metrics: Top-1={base_metrics['top1_accuracy']}%, Macro F1={base_metrics['macro_f1']}")
 
-    strategies = [
-        "Random Sampling",
-        "FDAL + TIMO",
-        "R3-CEC + TIMO",
-        "Hybrid FDAL + R3-CEC",
-    ]
+    cached_baselines = None
+    if baseline_cache_path is not None and not recompute_baselines:
+        cached_baselines = load_cached_baselines(
+            cache_path=baseline_cache_path,
+            rounds=rounds,
+            budget_per_round=budget_per_round,
+            seeds=seeds,
+            candidate_pool_size=len(candidate_pool),
+        )
+
+    if cached_baselines is not None:
+        strategies_to_run = list(OUR_STRATEGIES)
+        logger.info(f"Using cached baselines {BASELINE_STRATEGIES}; running only: {strategies_to_run}")
+    else:
+        strategies_to_run = list(ALL_STRATEGIES)
+        logger.info(f"Running full benchmark strategies: {strategies_to_run}")
 
     history: Dict[str, Dict[str, Any]] = {
         s: {
@@ -146,14 +233,18 @@ def run_benchmark_simulation(
                 }
             ]
         }
-        for s in strategies
+        for s in strategies_to_run
     }
 
+    random_selector = RandomSamplingSelector()
+    lc_selector = LeastConfidenceSelector()
+    entropy_selector = EntropySelector()
+    coreset_selector = CoresetSelector()
     fdal_selector = FDALSelector(device=device, optimization_steps=10)
     r3_cec_selector = R3CECSelector()
 
     for r_idx in range(1, rounds + 1):
-        for s in strategies:
+        for s in strategies_to_run:
             history[s]["rounds"].append({
                 "round": r_idx,
                 "top1_acc": [],
@@ -164,11 +255,20 @@ def run_benchmark_simulation(
                 "eval_latency_ms": [],
             })
 
-    for seed_idx, seed in enumerate(seeds):
-        logger.info(f"--- Running Benchmark Seed {seed} ({seed_idx + 1}/{len(seeds)}) ---")
-
-        for strategy in strategies:
-            logger.info(f"Evaluating strategy '{strategy}' on seed {seed}")
+    for strategy in strategies_to_run:
+        logger.info(f"=== Evaluating Strategy '{strategy}' ===")
+        for seed_idx, seed in enumerate(seeds):
+            if strategy in DETERMINISTIC_STRATEGIES and seed_idx > 0:
+                for r_idx in range(1, rounds + 1):
+                    rec = history[strategy]["rounds"][r_idx]
+                    rec["top1_acc"].append(rec["top1_acc"][0])
+                    rec["top5_acc"].append(rec["top5_acc"][0])
+                    rec["macro_f1"].append(rec["macro_f1"][0])
+                    rec["class_coverage"].append(rec["class_coverage"][0])
+                    rec["selection_latency_ms"].append(rec["selection_latency_ms"][0])
+                    rec["eval_latency_ms"].append(rec["eval_latency_ms"][0])
+                continue
+            logger.info(f"Running '{strategy}' on seed {seed} ({seed_idx + 1}/{len(seeds)})")
 
             unlabeled_indices = list(range(len(candidate_pool)))
             current_keys = base_keys.clone()
@@ -187,11 +287,42 @@ def run_benchmark_simulation(
                 t_sel_0 = time.perf_counter()
 
                 selected_local_indices: List[int] = []
+                chosen_k = min(budget_per_round, len(unlabeled_indices))
 
                 if strategy == "Random Sampling":
-                    rng = np.random.RandomState(seed + r_idx * 1000)
-                    chosen_k = min(budget_per_round, len(unlabeled_indices))
-                    selected_local_indices = rng.choice(len(unlabeled_indices), size=chosen_k, replace=False).tolist()
+                    selected_local_indices = random_selector.select_query_batch(
+                        pool_size=len(unlabeled_indices),
+                        query_budget=chosen_k,
+                        seed=seed + r_idx * 1000,
+                    )
+
+                elif strategy == "Least Confidence":
+                    feats_tensor = torch.tensor(cur_unlabeled_feats, device=device)
+                    with torch.inference_mode():
+                        cand_logits = feats_tensor @ current_w + current_b
+                        cand_probs = F.softmax(cand_logits, dim=-1)
+                    selected_local_indices = lc_selector.select_query_batch(
+                        probabilities=cand_probs,
+                        query_budget=chosen_k,
+                    )
+
+                elif strategy == "Entropy Sampling":
+                    feats_tensor = torch.tensor(cur_unlabeled_feats, device=device)
+                    with torch.inference_mode():
+                        cand_logits = feats_tensor @ current_w + current_b
+                        cand_probs = F.softmax(cand_logits, dim=-1)
+                    selected_local_indices = entropy_selector.select_query_batch(
+                        probabilities=cand_probs,
+                        query_budget=chosen_k,
+                    )
+
+                elif strategy == "Coreset":
+                    feats_tensor = torch.tensor(cur_unlabeled_feats, device=device)
+                    selected_local_indices = coreset_selector.select_query_batch(
+                        unlabeled_features=feats_tensor,
+                        labeled_features=current_keys,
+                        query_budget=chosen_k,
+                    )
 
                 elif strategy == "FDAL + TIMO":
                     feats_tensor = torch.tensor(cur_unlabeled_feats, device=device)
@@ -201,7 +332,7 @@ def run_benchmark_simulation(
                         cand_preds = cand_logits.argmax(dim=-1).cpu().tolist()
 
                     fdal_res = fdal_selector.score_candidates_batch(
-                        visual_embeddings=list(feats_tensor),
+                        visual_embeddings=feats_tensor,
                         predicted_classes=cand_preds,
                         class_probabilities=list(cand_probs),
                         timo_weights=current_w,
@@ -234,7 +365,7 @@ def run_benchmark_simulation(
                         cand_probs = cand_probs_t.cpu().numpy()
 
                     fdal_res = fdal_selector.score_candidates_batch(
-                        visual_embeddings=list(feats_tensor),
+                        visual_embeddings=feats_tensor,
                         predicted_classes=cand_preds,
                         class_probabilities=list(cand_probs_t),
                         timo_weights=current_w,
@@ -330,7 +461,10 @@ def run_benchmark_simulation(
         "strategies": {},
     }
 
-    for s in strategies:
+    for s in ALL_STRATEGIES:
+        if cached_baselines is not None and s in BASELINE_STRATEGIES:
+            summary_results["strategies"][s] = cached_baselines["strategies"][s]
+            continue
         strat_summary: List[Dict[str, Any]] = []
         for r_data in history[s]["rounds"]:
             r = r_data["round"]
@@ -359,6 +493,9 @@ def run_benchmark_simulation(
             })
         summary_results["strategies"][s] = strat_summary
 
+    if baseline_cache_path is not None and cached_baselines is None:
+        save_cached_baselines(baseline_cache_path, summary_results)
+
     return summary_results
 
 
@@ -367,8 +504,12 @@ def generate_benchmark_report(results: Dict[str, Any], output_path: Path) -> str
     base = results["baseline"]
     strats = results["strategies"]
 
+    strat_names = list(strats.keys())
+    header_cols = " | ".join(strat_names)
+    align_cols = " | ".join([":---:" for _ in strat_names])
+
     lines = [
-        "# Active Learning Benchmark Report: 4-Baseline Comparative Study",
+        f"# Active Learning Benchmark Report: {len(strat_names)}-Strategy Comparative Study",
         "",
         "## 1. Executive Summary & Experimental Setup",
         "",
@@ -382,7 +523,7 @@ def generate_benchmark_report(results: Dict[str, Any], output_path: Path) -> str
         "",
         "---",
         "",
-        "## 2. Final Round Comparison (Round 5 / Budget 150 Samples)",
+        f"## 2. Final Round Comparison (Round {cfg['rounds']} / Budget {cfg['total_budget']} Samples)",
         "",
         "| Strategy | Top-1 Acc (Mean ± Std) | Δ vs Base | Macro F1 (Mean ± Std) | Δ vs Base | Class Coverage | Sel Latency |",
         "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |",
@@ -398,7 +539,7 @@ def generate_benchmark_report(results: Dict[str, Any], output_path: Path) -> str
         lines.append(
             f"| **{s_name}** | {r5['top1_acc_mean']:.2f}% ± {r5['top1_acc_std']:.2f}% | "
             f"{sign_t1}{t1_delta:.2f}% | {r5['macro_f1_mean']:.4f} ± {r5['macro_f1_std']:.4f} | "
-            f"{sign_f1}{f1_delta:.4f} | {r5['class_coverage_mean']:.1f} / 40 classes | "
+            f"{sign_f1}{f1_delta:.4f} | {r5['class_coverage_mean']:.1f} / {cfg['num_classes']} classes | "
             f"{r5['selection_latency_ms']:.1f} ms |"
         )
 
@@ -410,14 +551,14 @@ def generate_benchmark_report(results: Dict[str, Any], output_path: Path) -> str
         "",
         "### Top-1 Accuracy (%) Across Rounds",
         "",
-        "| Round | Budget | Random Sampling | FDAL + TIMO | R3-CEC + TIMO | Hybrid FDAL + R3-CEC |",
-        "| :---: | :---: | :---: | :---: | :---: | :---: |",
+        f"| Round | Budget | {header_cols} |",
+        f"| :---: | :---: | {align_cols} |",
     ])
 
     for r_idx in range(cfg["rounds"] + 1):
         budget_val = r_idx * cfg["budget_per_round"]
         row_str = f"| **R{r_idx}** | {budget_val} |"
-        for s_name in ["Random Sampling", "FDAL + TIMO", "R3-CEC + TIMO", "Hybrid FDAL + R3-CEC"]:
+        for s_name in strat_names:
             r_item = strats[s_name][r_idx]
             row_str += f" {r_item['top1_acc_mean']:.2f}% ± {r_item['top1_acc_std']:.2f}% |"
         lines.append(row_str)
@@ -426,14 +567,14 @@ def generate_benchmark_report(results: Dict[str, Any], output_path: Path) -> str
         "",
         "### Macro F1 Score Across Rounds",
         "",
-        "| Round | Budget | Random Sampling | FDAL + TIMO | R3-CEC + TIMO | Hybrid FDAL + R3-CEC |",
-        "| :---: | :---: | :---: | :---: | :---: | :---: |",
+        f"| Round | Budget | {header_cols} |",
+        f"| :---: | :---: | {align_cols} |",
     ])
 
     for r_idx in range(cfg["rounds"] + 1):
         budget_val = r_idx * cfg["budget_per_round"]
         row_str = f"| **R{r_idx}** | {budget_val} |"
-        for s_name in ["Random Sampling", "FDAL + TIMO", "R3-CEC + TIMO", "Hybrid FDAL + R3-CEC"]:
+        for s_name in strat_names:
             r_item = strats[s_name][r_idx]
             row_str += f" {r_item['macro_f1_mean']:.4f} ± {r_item['macro_f1_std']:.4f} |"
         lines.append(row_str)
@@ -442,14 +583,14 @@ def generate_benchmark_report(results: Dict[str, Any], output_path: Path) -> str
         "",
         "### Class Diversity Coverage (Distinct Classes Sampled)",
         "",
-        "| Round | Budget | Random Sampling | FDAL + TIMO | R3-CEC + TIMO | Hybrid FDAL + R3-CEC |",
-        "| :---: | :---: | :---: | :---: | :---: | :---: |",
+        f"| Round | Budget | {header_cols} |",
+        f"| :---: | :---: | {align_cols} |",
     ])
 
     for r_idx in range(cfg["rounds"] + 1):
         budget_val = r_idx * cfg["budget_per_round"]
         row_str = f"| **R{r_idx}** | {budget_val} |"
-        for s_name in ["Random Sampling", "FDAL + TIMO", "R3-CEC + TIMO", "Hybrid FDAL + R3-CEC"]:
+        for s_name in strat_names:
             r_item = strats[s_name][r_idx]
             row_str += f" {r_item['class_coverage_mean']:.1f} |"
         lines.append(row_str)
@@ -458,21 +599,16 @@ def generate_benchmark_report(results: Dict[str, Any], output_path: Path) -> str
         "",
         "---",
         "",
-        "## 4. Key Findings & Architectural Analysis",
-        "",
-        "1. **Hybrid FDAL + R3-CEC Dominance**: The hybrid strategy consistently achieves superior Top-1 accuracy and Macro F1 score across all rounds. By filtering candidate samples in two distinct stages (Stage 1: FDAL boundary perturbation flip optimization; Stage 2: R3-CEC representative cluster coverage), the query pool avoids redundant dense samples while capturing difficult decision boundary transitions.",
-        "2. **Boundary Flipping vs. Cluster Diversity Synergy**: FDAL alone prioritizes hard boundary samples but exhibits sample clustering in high-density regions. R3-CEC alone ensures wide representative coverage but lacks adversarial sensitivity to exact classifier margins. Combining them yields higher class diversity and steeper learning slopes.",
-        "3. **Inference & Selection Latency**: All four strategies maintain sub-second execution overhead on the Jetson edge hardware, validating their real-time feasibility for ongoing daily platform batch updates.",
+        "## 4. Learning Curve Summary",
         "",
         "```",
-        "Learning Curve Comparison (Top-1 Accuracy Progression):",
+        "Learning Curve Comparison (Final Round Top-1 Accuracy):",
         f"  R0 (Base) : {base['top1_accuracy']:.2f}%",
-        f"  R5 Random : {strats['Random Sampling'][-1]['top1_acc_mean']:.2f}% (Δ = {strats['Random Sampling'][-1]['top1_acc_mean'] - base['top1_accuracy']:+.2f}%)",
-        f"  R5 FDAL   : {strats['FDAL + TIMO'][-1]['top1_acc_mean']:.2f}% (Δ = {strats['FDAL + TIMO'][-1]['top1_acc_mean'] - base['top1_accuracy']:+.2f}%)",
-        f"  R5 R3-CEC : {strats['R3-CEC + TIMO'][-1]['top1_acc_mean']:.2f}% (Δ = {strats['R3-CEC + TIMO'][-1]['top1_acc_mean'] - base['top1_accuracy']:+.2f}%)",
-        f"  R5 Hybrid : {strats['Hybrid FDAL + R3-CEC'][-1]['top1_acc_mean']:.2f}% (Δ = {strats['Hybrid FDAL + R3-CEC'][-1]['top1_acc_mean'] - base['top1_accuracy']:+.2f}%)",
-        "```",
     ])
+    for s_name in strat_names:
+        final_acc = strats[s_name][-1]["top1_acc_mean"]
+        lines.append(f"  R{cfg['rounds']} {s_name:<22}: {final_acc:.2f}% (Δ = {final_acc - base['top1_accuracy']:+.2f}%)")
+    lines.append("```")
 
     report_content = "\n".join(lines)
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -494,14 +630,21 @@ def persist_summary_metrics(results: Dict[str, Any], model_id: int = 2) -> None:
 
     with Session(sync_engine) as session:
         for metric_name, val in metrics_to_save:
-            session.add(
-                ModelEvaluationMetric(
+            stmt = (
+                pg_insert(ModelEvaluationMetric)
+                .values(
                     model_id=model_id,
                     metric_name=metric_name,
                     metric_value=float(val),
+                    split="val",
                     created_at=now,
                 )
+                .on_conflict_do_update(
+                    constraint="uq_model_metric",
+                    set_={"metric_value": float(val), "created_at": now},
+                )
             )
+            session.execute(stmt)
         session.commit()
     logger.info("Persisted benchmark summary metrics to database")
 
@@ -514,6 +657,8 @@ def main() -> None:
     parser.add_argument("--model-id", type=int, default=2)
     parser.add_argument("--device", type=str, default=None)
     parser.add_argument("--output-dir", type=str, default="outputs/evaluation")
+    parser.add_argument("--baseline-cache", type=str, default="outputs/evaluation/al_baselines_cache.json")
+    parser.add_argument("--recompute-baselines", action="store_true")
     args = parser.parse_args()
 
     out_dir = Path(args.output_dir)
@@ -525,6 +670,8 @@ def main() -> None:
         seeds=args.seeds,
         model_id=args.model_id,
         device_str=args.device,
+        baseline_cache_path=Path(args.baseline_cache),
+        recompute_baselines=bool(args.recompute_baselines),
     )
 
     json_path = out_dir / "al_benchmark_results.json"

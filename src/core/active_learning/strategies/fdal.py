@@ -34,6 +34,7 @@ class FDALSelector:
         margin: float = 0.01,
         device: Optional[Union[str, torch.device]] = None,
         random_seed: int = 42,
+        batch_size: int = 64,
     ) -> None:
         self.eta = float(eta)
         self.learning_rate = float(learning_rate)
@@ -41,6 +42,7 @@ class FDALSelector:
         self.lambda_hyp = float(lambda_hyp)
         self.margin = float(margin)
         self.random_seed = int(random_seed)
+        self.batch_size = max(1, int(batch_size))
         self.device = torch.device(device if device is not None else ("cuda:0" if torch.cuda.is_available() else "cpu"))
         self._anchors: Optional[torch.Tensor] = None
 
@@ -134,6 +136,119 @@ class FDALSelector:
         self._anchors = anchors
         return self._anchors
 
+    def optimize_perturbation_batch(
+        self,
+        visual_embeddings: Union[np.ndarray, torch.Tensor, List[Union[np.ndarray, torch.Tensor]]],
+        original_predicted_classes: Union[List[int], torch.Tensor],
+        timo_weights: torch.Tensor,
+        timo_bias: torch.Tensor,
+        anchors: Optional[torch.Tensor] = None,
+        eta: Optional[float] = None,
+        batch_size: Optional[int] = None,
+    ) -> Tuple[List[int], List[List[int]]]:
+        eff_eta = float(eta if eta is not None else self.eta)
+        eff_batch_size = max(1, int(batch_size if batch_size is not None else self.batch_size))
+        class_anchors = anchors if anchors is not None else self.load_class_anchors()
+        class_anchors = class_anchors.to(device=self.device, dtype=torch.float32)
+
+        w = timo_weights.to(device=self.device, dtype=torch.float32)
+        b = timo_bias.to(device=self.device, dtype=torch.float32)
+
+        if isinstance(visual_embeddings, torch.Tensor):
+            z_all = visual_embeddings.to(device=self.device, dtype=torch.float32)
+        elif isinstance(visual_embeddings, list):
+            z_all = torch.stack(
+                [
+                    t.to(device=self.device, dtype=torch.float32)
+                    if isinstance(t, torch.Tensor)
+                    else torch.as_tensor(t, dtype=torch.float32, device=self.device)
+                    for t in visual_embeddings
+                ],
+                dim=0,
+            )
+        else:
+            z_all = torch.as_tensor(visual_embeddings, dtype=torch.float32, device=self.device)
+
+        if z_all.ndim == 1:
+            z_all = z_all.unsqueeze(0)
+        z_all = z_all / torch.clamp(z_all.norm(dim=-1, keepdim=True), min=1e-8)
+
+        n_total = int(z_all.shape[0])
+        if n_total == 0:
+            return [], []
+
+        if isinstance(original_predicted_classes, torch.Tensor):
+            orig_cls_all = original_predicted_classes.to(device=self.device, dtype=torch.long)
+        else:
+            orig_cls_all = torch.tensor([int(c) for c in original_predicted_classes], dtype=torch.long, device=self.device)
+
+        num_classes = int(class_anchors.shape[0])
+        dim = int(class_anchors.shape[1])
+
+        rng = torch.Generator(device=self.device)
+        rng.manual_seed(self.random_seed)
+        base_alpha_init = torch.normal(
+            mean=eff_eta / 2.0,
+            std=eff_eta / 4.0,
+            size=(num_classes, dim),
+            generator=rng,
+            device=self.device,
+        ).clamp_(1e-8, eff_eta)
+
+        anchors_exp = class_anchors.unsqueeze(0)
+        flip_counts: List[int] = []
+        flipped_classes_list: List[List[int]] = []
+
+        for start in range(0, n_total, eff_batch_size):
+            end = min(start + eff_batch_size, n_total)
+            cur_b = end - start
+            z_batch = z_all[start:end].unsqueeze(1).expand(cur_b, num_classes, dim)
+            orig_cls_batch = orig_cls_all[start:end]
+            b_idx = torch.arange(cur_b, device=self.device)
+
+            alpha = torch.nn.Parameter(base_alpha_init.unsqueeze(0).expand(cur_b, num_classes, dim).clone())
+            optimizer = torch.optim.Adam([alpha], lr=self.learning_rate)
+
+            for _ in range(self.optimization_steps):
+                optimizer.zero_grad()
+                mixed = (1.0 - alpha) * z_batch + alpha * anchors_exp
+                mixed_norm = mixed / torch.clamp(mixed.norm(dim=-1, keepdim=True), min=1e-8)
+                logits = mixed_norm @ w + b
+
+                pred_logits = logits[b_idx, :, orig_cls_batch]
+                other_logits = logits.clone()
+                other_logits[b_idx, :, orig_cls_batch] = -float("inf")
+                max_other, _ = other_logits.max(dim=-1)
+
+                margin_loss = torch.clamp(pred_logits - max_other + self.margin, min=0.0).mean(dim=-1)
+                reg_loss = (alpha ** 2).mean(dim=(-2, -1))
+                loss = (self.lambda_hyp * margin_loss + (1.0 - self.lambda_hyp) * reg_loss).sum()
+
+                loss.backward()
+                optimizer.step()
+
+                with torch.no_grad():
+                    alpha.clamp_(1e-8, eff_eta)
+
+            with torch.no_grad():
+                final_mixed = (1.0 - alpha) * z_batch + alpha * anchors_exp
+                final_norm = final_mixed / torch.clamp(final_mixed.norm(dim=-1, keepdim=True), min=1e-8)
+                final_logits = final_norm @ w + b
+                final_preds = final_logits.argmax(dim=-1)
+
+                flip_mask = final_preds != orig_cls_batch.unsqueeze(1)
+                counts_chunk = flip_mask.sum(dim=-1).cpu().tolist()
+                for i in range(cur_b):
+                    flip_counts.append(int(counts_chunk[i]))
+                    flipped_classes_list.append(flip_mask[i].nonzero(as_tuple=True)[0].cpu().tolist())
+
+            del alpha, optimizer, z_batch, final_mixed, final_norm, final_logits, final_preds, flip_mask
+
+        if self.device.type == "cuda":
+            torch.cuda.empty_cache()
+
+        return flip_counts, flipped_classes_list
+
     def optimize_perturbation_and_count_flips(
         self,
         visual_embedding: Union[np.ndarray, torch.Tensor],
@@ -143,77 +258,16 @@ class FDALSelector:
         anchors: Optional[torch.Tensor] = None,
         eta: Optional[float] = None,
     ) -> Tuple[int, List[int]]:
-        eff_eta = float(eta if eta is not None else self.eta)
-        class_anchors = anchors if anchors is not None else self.load_class_anchors()
-        class_anchors = class_anchors.to(device=self.device, dtype=torch.float32)
-
-        w = timo_weights.to(device=self.device, dtype=torch.float32)
-        b = timo_bias.to(device=self.device, dtype=torch.float32)
-
-        if isinstance(visual_embedding, (np.ndarray, list)):
-            z = torch.as_tensor(visual_embedding, dtype=torch.float32, device=self.device)
-        else:
-            z = visual_embedding.to(device=self.device, dtype=torch.float32)
-
-        if z.ndim == 1:
-            z = z.unsqueeze(0)
-        z = z / torch.clamp(z.norm(dim=-1, keepdim=True), min=1e-8)
-
-        num_classes = class_anchors.shape[0]
-        dim = class_anchors.shape[1]
-
-        rng = torch.Generator(device=self.device)
-        rng.manual_seed(self.random_seed)
-        alpha_init = torch.normal(
-            mean=eff_eta / 2.0,
-            std=eff_eta / 4.0,
-            size=(num_classes, dim),
-            generator=rng,
-            device=self.device,
-        ).clamp_(1e-8, eff_eta)
-
-        alpha = torch.nn.Parameter(alpha_init)
-        optimizer = torch.optim.Adam([alpha], lr=self.learning_rate)
-
-        z_rep = z.expand(num_classes, dim)
-        orig_cls = int(original_predicted_class)
-
-        for _ in range(self.optimization_steps):
-            optimizer.zero_grad()
-            mixed = (1.0 - alpha) * z_rep + alpha * class_anchors
-            mixed_norm = mixed / torch.clamp(mixed.norm(dim=-1, keepdim=True), min=1e-8)
-            logits = mixed_norm @ w + b
-
-            pred_logits = logits[:, orig_cls]
-            other_logits = logits.clone()
-            other_logits[:, orig_cls] = -float("inf")
-            max_other, _ = other_logits.max(dim=-1)
-
-            margin_loss = torch.clamp(pred_logits - max_other + self.margin, min=0.0).mean()
-            reg_loss = (alpha ** 2).mean()
-            loss = self.lambda_hyp * margin_loss + (1.0 - self.lambda_hyp) * reg_loss
-
-            loss.backward()
-            optimizer.step()
-
-            with torch.no_grad():
-                alpha.clamp_(1e-8, eff_eta)
-
-        with torch.no_grad():
-            final_mixed = (1.0 - alpha) * z_rep + alpha * class_anchors
-            final_norm = final_mixed / torch.clamp(final_mixed.norm(dim=-1, keepdim=True), min=1e-8)
-            final_logits = final_norm @ w + b
-            final_preds = final_logits.argmax(dim=-1)
-
-            flip_mask = final_preds != orig_cls
-            flip_count = int(flip_mask.sum().item())
-            flipped_classes = flip_mask.nonzero(as_tuple=True)[0].cpu().tolist()
-
-        del alpha, optimizer, z_rep, final_mixed, final_norm, final_logits, final_preds, flip_mask
-        if self.device.type == "cuda":
-            torch.cuda.empty_cache()
-
-        return flip_count, flipped_classes
+        flip_counts, flipped_classes_list = self.optimize_perturbation_batch(
+            visual_embeddings=[visual_embedding],
+            original_predicted_classes=[int(original_predicted_class)],
+            timo_weights=timo_weights,
+            timo_bias=timo_bias,
+            anchors=anchors,
+            eta=eta,
+            batch_size=1,
+        )
+        return flip_counts[0], flipped_classes_list[0]
 
     def compute_calibrated_entropy(
         self,
@@ -278,7 +332,10 @@ class FDALSelector:
         probs_arr = np.array([p if isinstance(p, np.ndarray) else p.detach().cpu().numpy() for p in class_probabilities])
         entropies = self.compute_calibrated_entropy(probs_arr, reference_prior=reference_prior)
 
-        results: List[Dict[str, Any]] = []
+        results: List[Dict[str, Any]] = [{} for _ in range(n_candidates)]
+        valid_indices: List[int] = []
+        valid_embs: List[Union[np.ndarray, torch.Tensor]] = []
+        valid_preds: List[int] = []
 
         for idx in range(n_candidates):
             v_emb = visual_embeddings[idx]
@@ -286,35 +343,41 @@ class FDALSelector:
             e_fallback = float(entropies[idx])
 
             if v_emb is None:
-                results.append({
+                results[idx] = {
                     "candidate_index": idx,
                     "flip_count": 0,
                     "fallback_entropy": e_fallback,
                     "fdal_tuple": (0, e_fallback),
                     "fdal_priority": self.compute_scalar_priority(0, e_fallback, num_classes=num_classes),
                     "flipped_anchor_classes": [],
-                })
-                continue
+                }
+            else:
+                valid_indices.append(idx)
+                valid_embs.append(v_emb)
+                valid_preds.append(pred_cls)
 
-            s_flip, flipped_anchors = self.optimize_perturbation_and_count_flips(
-                visual_embedding=v_emb,
-                original_predicted_class=pred_cls,
+        if valid_indices:
+            flip_counts, flipped_lists = self.optimize_perturbation_batch(
+                visual_embeddings=valid_embs,
+                original_predicted_classes=valid_preds,
                 timo_weights=timo_weights,
                 timo_bias=timo_bias,
                 anchors=class_anchors,
                 eta=eff_eta,
             )
-
-            scalar_p = self.compute_scalar_priority(s_flip, e_fallback, num_classes=num_classes)
-
-            results.append({
-                "candidate_index": idx,
-                "flip_count": s_flip,
-                "fallback_entropy": e_fallback,
-                "fdal_tuple": (s_flip, e_fallback),
-                "fdal_priority": scalar_p,
-                "flipped_anchor_classes": flipped_anchors,
-            })
+            for pos, orig_idx in enumerate(valid_indices):
+                s_flip = flip_counts[pos]
+                flipped_anchors = flipped_lists[pos]
+                e_fallback = float(entropies[orig_idx])
+                scalar_p = self.compute_scalar_priority(s_flip, e_fallback, num_classes=num_classes)
+                results[orig_idx] = {
+                    "candidate_index": orig_idx,
+                    "flip_count": s_flip,
+                    "fallback_entropy": e_fallback,
+                    "fdal_tuple": (s_flip, e_fallback),
+                    "fdal_priority": scalar_p,
+                    "flipped_anchor_classes": flipped_anchors,
+                }
 
         logger.debug(
             f"FDAL scored {n_candidates} candidate(s): "
