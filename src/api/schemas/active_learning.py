@@ -1,5 +1,6 @@
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, Field
+from src.api.schemas.models import RebuildPhaseItem
 
 
 class DetectionBoxScore(BaseModel):
@@ -207,3 +208,55 @@ class SelectCandidatesResponse(BaseModel):
     selected_candidates: List[SelectedCandidateItem]
 
 ActiveLearningSelectionBatchRequest = ActiveLearningRecordBatchRequest
+
+
+class ALBenchmarkRunRequest(BaseModel):
+    force: bool = Field(False, description="Force re-running the benchmark and stream live progress/raw logs")
+    recompute_baselines: bool = Field(False, description="Also recompute permanent baseline cache (Random, LC, Entropy, Coreset)")
+    rounds: int = Field(5, ge=1, le=20)
+    budget_per_round: int = Field(20, ge=1, le=200)
+    seeds: List[int] = Field(default_factory=lambda: [1, 10, 100, 1000, 10000])
+    test_ratio: float = Field(0.3, gt=0.05, lt=0.9)
+    split_seed: int = Field(42)
+
+
+class ALBenchmarkRoundPoint(BaseModel):
+    round: int
+    cumulative_budget: int
+    top1_acc_mean: float
+    top1_acc_std: float
+    top5_acc_mean: float
+    top5_acc_std: float
+    macro_f1_mean: float
+    macro_f1_std: float
+    class_coverage_mean: float
+    selection_latency_ms: float
+    eval_latency_ms: float
+
+
+class ALBenchmarkResponse(BaseModel):
+    status: str = Field(..., description="COMPLETED, RUNNING, or NOT_RUN")
+    source: str = Field(..., description="cached or live")
+    run_id: Optional[str] = None
+    active_run_id: Optional[str] = None
+    generated_at: Optional[str] = None
+    stream_url: Optional[str] = None
+    status_url: Optional[str] = None
+    phases: List[RebuildPhaseItem] = Field(default_factory=list)
+    baseline: Optional[Dict[str, Any]] = None
+    config: Optional[Dict[str, Any]] = None
+    strategies: Dict[str, List[ALBenchmarkRoundPoint]] = Field(default_factory=dict)
+
+
+class ALBenchmarkRunStatusResponse(BaseModel):
+    run_id: str
+    status: str
+    progress_pct: float = 0.0
+    current_step: Optional[Dict[str, Any]] = None
+    phases: List[RebuildPhaseItem] = Field(default_factory=list)
+    raw_logs: List[str] = Field(default_factory=list)
+    next_log_offset: int = 0
+    results: Optional[Dict[str, Any]] = None
+    error: Optional[str] = None
+    started_at: Optional[str] = None
+    finished_at: Optional[str] = None

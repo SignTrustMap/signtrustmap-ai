@@ -143,7 +143,7 @@ def test_ai_hybrid_04_corner_case_n_ge_3k(hybrid_selector: HybridALSelector):
             save_db=True,
         )
         assert res["total_pool_size"] == 12
-        assert res["shortlist_size"] == 9
+        assert res["shortlist_size"] == 12
         assert res["selected_count"] == 3
         assert len(res["selected_candidates"]) == 3
 

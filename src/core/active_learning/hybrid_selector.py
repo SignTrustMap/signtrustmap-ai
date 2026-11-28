@@ -18,6 +18,7 @@ from src.infrastructure.models import (
     ActiveLearningRecord,
     CandidateEmbedding,
     ModelVersion,
+    SupportShot,
 )
 
 
@@ -353,7 +354,6 @@ class HybridALSelector:
             c["classify_confidence"] = float(probs[idx, pred_classes[idx]])
 
         k_eff = min(budget, n_samples)
-        m_shortlist = min(int(shortlist_factor) * budget, n_samples)
 
         if n_samples <= budget:
             logger.info(f"Corner Case (0 < N <= K): Selecting all {n_samples} candidates without clustering.")
@@ -392,31 +392,27 @@ class HybridALSelector:
                 "selected_candidates": selected_items,
             }
 
-        scores_arr = np.array([c["acquisition_score"] for c in candidates_data], dtype=np.float32)
-        if n_samples < int(shortlist_factor) * budget:
-            logger.info(f"Corner Case (K < N < 3K): Taking all {n_samples} candidates into K-Means.")
-            shortlist_indices = np.arange(n_samples)
-        else:
-            logger.info(f"Corner Case (N >= 3K): Taking Top-{m_shortlist} FDAL candidates into K-Means.")
-            shortlist_indices = np.argsort(-scores_arr)[:m_shortlist]
-
-        shortlist_features = embs[shortlist_indices]
-        shortlist_probs = probs[shortlist_indices]
-        shortlist_preds = pred_classes[shortlist_indices]
-
-        sel_indices_local, detail_records = self.r3_cec_selector.select_candidates_with_details(
-            visual_features=shortlist_features,
-            probabilities=shortlist_probs,
+        labeled_feats = self._load_support_features(model_id=model_id, fallback_dim=int(embs.shape[1]))
+        sel_indices_local, detail_records = self.select_query_batch_soft_fusion(
+            visual_features=embs_tensor,
+            probabilities=torch.from_numpy(probs).to(self.device),
+            predicted_classes=pred_classes.tolist(),
+            timo_weights=timo_weights,
+            timo_bias=timo_bias,
+            anchors=class_anchors,
+            labeled_features=labeled_feats,
             labeled_counts=labeled_counts,
             query_budget=k_eff,
             reference_prior=p0,
+            fdal_results=fdal_res,
+            return_details=True,
         )
 
         selected_items = []
         detail_map = {d["sample_index"]: d for d in detail_records}
 
         for local_idx in sel_indices_local:
-            global_c = candidates_data[shortlist_indices[local_idx]]
+            global_c = candidates_data[local_idx]
             d = detail_map.get(local_idx, {})
             item = {
                 "candidate_id": str(global_c["candidate_id"]),
@@ -436,8 +432,7 @@ class HybridALSelector:
         if save_db:
             shortlist_details = []
             for local_idx, d in detail_map.items():
-                g_c = candidates_data[shortlist_indices[local_idx]]
-                shortlist_details.append((g_c, d))
+                shortlist_details.append((candidates_data[local_idx], d))
             self._persist_selection_results(
                 run_id=run_id,
                 model_id=model_id,
@@ -450,7 +445,7 @@ class HybridALSelector:
         return {
             "run_id": run_id,
             "total_pool_size": n_samples,
-            "shortlist_size": len(shortlist_indices),
+            "shortlist_size": n_samples,
             "query_budget": budget,
             "selected_count": len(selected_items),
             "selected_candidates": selected_items,
@@ -542,6 +537,166 @@ class HybridALSelector:
                 logger.info(f"Persisted AL selection results for run_id='{run_id}', selected={len(selected_items)}.")
         except Exception as e:
             logger.error(f"Failed to persist AL selection results for run_id='{run_id}': {e}")
+
+    def _load_support_features(self, model_id: int, fallback_dim: int = 512) -> torch.Tensor:
+        try:
+            with get_sync_db() as session:
+                rows = session.execute(
+                    select(SupportShot.embedding).where(SupportShot.model_id == model_id)
+                ).scalars().all()
+                valid = [np.asarray(r, dtype=np.float32) for r in rows if r is not None]
+                if valid:
+                    return torch.tensor(np.stack(valid, axis=0), device=self.device, dtype=torch.float32)
+        except Exception as e:
+            logger.warning(f"Failed to load support features for model_id={model_id}: {e}")
+        return torch.empty((0, fallback_dim), device=self.device, dtype=torch.float32)
+
+    @staticmethod
+    def _rank_normalize(values: np.ndarray) -> np.ndarray:
+        n = len(values)
+        if n <= 1:
+            return np.ones(n, dtype=np.float64)
+        order = np.argsort(values, kind="mergesort")
+        ranks = np.empty(n, dtype=np.float64)
+        ranks[order] = np.linspace(0.0, 1.0, n)
+        return ranks
+
+    def select_query_batch_soft_fusion(
+        self,
+        visual_features: torch.Tensor,
+        probabilities: torch.Tensor,
+        predicted_classes: List[int],
+        timo_weights: torch.Tensor,
+        timo_bias: torch.Tensor,
+        anchors: torch.Tensor,
+        labeled_features: torch.Tensor,
+        labeled_counts: Dict[int, int],
+        query_budget: int,
+        seed: int = 42,
+        reference_prior: Optional[np.ndarray] = None,
+        fdal_results: Optional[List[Dict[str, Any]]] = None,
+        return_details: bool = False,
+    ) -> Any:
+        n_samples = int(visual_features.shape[0])
+        k_eff = min(int(query_budget), n_samples)
+        if k_eff <= 0:
+            return ([], []) if return_details else []
+        if n_samples <= k_eff:
+            all_idx = list(range(n_samples))
+            if not return_details:
+                return all_idx
+            details = [
+                {
+                    "sample_index": i,
+                    "uncertainty_utility": 1.0,
+                    "residual_priority": 1.0,
+                    "cluster_id": i,
+                    "tri_rank_res": 1,
+                    "tri_rank_info": 1,
+                    "tri_rank_rep": 1,
+                    "aggregate_rank": 3,
+                    "selection_status": "ALL_SELECTED",
+                }
+                for i in all_idx
+            ]
+            return all_idx, details
+
+        feats_dev = visual_features.to(self.device, dtype=torch.float32)
+        probs_dev = probabilities.to(self.device, dtype=torch.float32)
+        probs_np = probs_dev.detach().cpu().numpy()
+        feats_np = feats_dev.detach().cpu().numpy()
+
+        fdal_res = fdal_results if fdal_results is not None else self.fdal_selector.score_candidates_batch(
+            visual_embeddings=feats_dev,
+            predicted_classes=predicted_classes,
+            class_probabilities=list(probs_dev),
+            timo_weights=timo_weights,
+            timo_bias=timo_bias,
+            anchors=anchors,
+            reference_prior=reference_prior,
+        )
+        fdal_scores = np.array([float(r["fdal_priority"]) for r in fdal_res], dtype=np.float64)
+        fdal_norm = self._rank_normalize(fdal_scores)
+
+        with torch.inference_mode():
+            p_clamped = torch.clamp(probs_dev, min=1e-8)
+            raw_ent = -(p_clamped * torch.log(p_clamped)).sum(dim=-1).cpu().numpy()
+            labeled_dev = labeled_features.to(self.device, dtype=torch.float32)
+            if labeled_dev.shape[0] > 0:
+                min_dists = torch.cdist(feats_dev, labeled_dev, p=2).min(dim=1).values.cpu().numpy()
+            else:
+                min_dists = np.ones(n_samples, dtype=np.float64)
+
+        ent_norm = self._rank_normalize(raw_ent)
+        novelty_norm = self._rank_normalize(min_dists)
+
+        _, _, u_r3 = self.r3_cec_selector.compute_calibrated_uncertainty(
+            probabilities=probs_np,
+            visual_features=feats_np,
+            apply_calibration=True,
+            reference_prior=reference_prior,
+        )
+        r3_norm = self._rank_normalize(u_r3)
+
+        rho = self.r3_cec_selector.compute_residual_priority(
+            predicted_classes=np.asarray(predicted_classes, dtype=np.int64),
+            labeled_counts=labeled_counts,
+        )
+        res_norm = self._rank_normalize(rho)
+
+        fusion_weight = 0.35 * ent_norm + 0.25 * fdal_norm + 0.25 * novelty_norm + 0.15 * r3_norm
+
+        self.r3_cec_selector.random_state = int(seed)
+        labels, centers = self.r3_cec_selector.weighted_kmeans_clustering(
+            visual_features=feats_np,
+            sample_weights=np.clip(fusion_weight, 1e-4, None),
+            n_clusters=k_eff,
+        )
+
+        selected_indices: List[int] = []
+        winner_set = set()
+        for m in range(len(centers)):
+            members = np.where(labels == m)[0]
+            if len(members) == 0:
+                continue
+            dists = np.linalg.norm(feats_np[members] - centers[m], axis=1)
+            rep_norm = self._rank_normalize(-dists)
+            member_scores = 0.65 * fusion_weight[members] + 0.20 * rep_norm + 0.15 * res_norm[members]
+            best_local = int(members[int(np.argmax(member_scores))])
+            selected_indices.append(best_local)
+            winner_set.add(best_local)
+
+        backfill_set = set()
+        if len(selected_indices) < k_eff:
+            remaining_mask = np.ones(n_samples, dtype=bool)
+            remaining_mask[selected_indices] = False
+            remaining = np.where(remaining_mask)[0]
+            deficit = k_eff - len(selected_indices)
+            top_extra = remaining[np.argsort(-fusion_weight[remaining])][:deficit]
+            for i in top_extra:
+                selected_indices.append(int(i))
+                backfill_set.add(int(i))
+
+        if not return_details:
+            return selected_indices
+
+        details = [
+            {
+                "sample_index": i,
+                "uncertainty_utility": float(fusion_weight[i]),
+                "residual_priority": float(rho[i]),
+                "cluster_id": int(labels[i]),
+                "tri_rank_res": None,
+                "tri_rank_info": None,
+                "tri_rank_rep": None,
+                "aggregate_rank": None,
+                "selection_status": (
+                    "CLUSTER_WINNER" if i in winner_set else ("BACKFILL" if i in backfill_set else "NOT_SELECTED")
+                ),
+            }
+            for i in range(n_samples)
+        ]
+        return selected_indices, details
 
 
 hybrid_al_selector = HybridALSelector()

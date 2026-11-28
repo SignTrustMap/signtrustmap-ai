@@ -1,6 +1,7 @@
 from typing import Optional, List
 from uuid import UUID
-from fastapi import APIRouter, Header, HTTPException, status, Depends
+from fastapi import APIRouter, Header, HTTPException, Query, status, Depends
+from fastapi.responses import JSONResponse, StreamingResponse
 import torch
 from loguru import logger
 from sqlalchemy import select
@@ -15,8 +16,12 @@ from src.core.active_learning.detection_scorer import al_engine
 from src.core.active_learning.store import al_store
 from src.core.active_learning.feedback_processor import feedback_processor
 from src.core.active_learning.retrain import trigger_retrain
+from src.core.active_learning.benchmark_runner import al_benchmark_runner
 from src.core.active_learning.hybrid_selector import hybrid_al_selector
 from src.api.schemas.active_learning import (
+    ALBenchmarkResponse,
+    ALBenchmarkRunRequest,
+    ALBenchmarkRunStatusResponse,
     SingleDetectionScoreRequest,
     SingleDetectionScoreResponse,
     BatchDetectionScoreRequest,
@@ -304,4 +309,115 @@ async def select_candidates_endpoint(request: SelectCandidatesRequest):
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Selecting candidates failed: {str(e)}",
         )
+
+
+@router.get("/benchmark", response_model=ALBenchmarkResponse)
+async def get_latest_al_benchmark():
+    latest = al_benchmark_runner.get_latest_results()
+    active_run_id = al_benchmark_runner.get_active_run_id()
+    if latest is None:
+        return ALBenchmarkResponse(
+            status="RUNNING" if active_run_id else "NOT_RUN",
+            source="cached",
+            active_run_id=active_run_id,
+            stream_url=f"/api/v1/active-learning/benchmark/runs/{active_run_id}/stream" if active_run_id else None,
+            status_url=f"/api/v1/active-learning/benchmark/runs/{active_run_id}" if active_run_id else None,
+        )
+    return ALBenchmarkResponse(
+        status="COMPLETED",
+        source="cached",
+        active_run_id=active_run_id,
+        generated_at=latest.get("generated_at"),
+        phases=latest.get("phases", []),
+        baseline=latest.get("baseline"),
+        config=latest.get("config"),
+        strategies=latest.get("strategies", {}),
+    )
+
+
+@router.post("/benchmark", response_model=ALBenchmarkResponse)
+async def run_or_load_al_benchmark(request: ALBenchmarkRunRequest):
+    if not request.force:
+        latest = al_benchmark_runner.get_latest_results()
+        if latest is not None and al_benchmark_runner.configs_match(
+            latest,
+            rounds=request.rounds,
+            budget_per_round=request.budget_per_round,
+            seeds=request.seeds,
+            test_ratio=request.test_ratio,
+            split_seed=request.split_seed,
+        ):
+            return ALBenchmarkResponse(
+                status="COMPLETED",
+                source="cached",
+                active_run_id=al_benchmark_runner.get_active_run_id(),
+                generated_at=latest.get("generated_at"),
+                phases=latest.get("phases", []),
+                baseline=latest.get("baseline"),
+                config=latest.get("config"),
+                strategies=latest.get("strategies", {}),
+            )
+
+    try:
+        run_id = al_benchmark_runner.start_run(
+            rounds=request.rounds,
+            budget_per_round=request.budget_per_round,
+            seeds=request.seeds,
+            recompute_baselines=request.recompute_baselines,
+            test_ratio=request.test_ratio,
+            split_seed=request.split_seed,
+        )
+    except RuntimeError as e:
+        active_id = al_benchmark_runner.get_active_run_id()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "message": str(e),
+                "active_run_id": active_id,
+                "stream_url": f"/api/v1/active-learning/benchmark/runs/{active_id}/stream" if active_id else None,
+                "status_url": f"/api/v1/active-learning/benchmark/runs/{active_id}" if active_id else None,
+            },
+        )
+
+    payload = ALBenchmarkResponse(
+        status="RUNNING",
+        source="live",
+        run_id=run_id,
+        active_run_id=run_id,
+        stream_url=f"/api/v1/active-learning/benchmark/runs/{run_id}/stream",
+        status_url=f"/api/v1/active-learning/benchmark/runs/{run_id}",
+    )
+    return JSONResponse(status_code=status.HTTP_202_ACCEPTED, content=payload.model_dump())
+
+
+@router.get("/benchmark/runs/{run_id}", response_model=ALBenchmarkRunStatusResponse)
+async def get_al_benchmark_run_status(
+    run_id: str,
+    log_offset: int = Query(0, ge=0, description="Return raw log lines starting from this index"),
+):
+    run_state = al_benchmark_runner.get_run_status(run_id=run_id, log_offset=log_offset)
+    if run_state is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Benchmark run '{run_id}' not found",
+        )
+    return ALBenchmarkRunStatusResponse(**run_state)
+
+
+@router.get("/benchmark/runs/{run_id}/stream")
+async def stream_al_benchmark_run(run_id: str):
+    if al_benchmark_runner.get_run_status(run_id=run_id) is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Benchmark run '{run_id}' not found",
+        )
+    return StreamingResponse(
+        al_benchmark_runner.iter_sse_events(run_id),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 

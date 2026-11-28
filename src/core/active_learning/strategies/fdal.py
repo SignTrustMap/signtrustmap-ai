@@ -116,17 +116,7 @@ class FDALSelector:
 
         unique_classes = torch.unique(labels).sort().values
         num_classes = int(unique_classes.max().item()) + 1 if len(unique_classes) > 0 else 100
-        dim = int(keys.shape[1])
-        anchors = torch.zeros((num_classes, dim), dtype=torch.float32, device=self.device)
-
-        for c in range(num_classes):
-            mask = labels == c
-            if mask.any():
-                mean_vec = keys[mask].mean(dim=0)
-                norm = torch.clamp(mean_vec.norm(dim=-1, keepdim=True), min=1e-8)
-                anchors[c] = mean_vec / norm
-            else:
-                logger.warning(f"Class {c} has no support shots for visual anchor computation.")
+        anchors = self.compute_anchors_from_support(keys, labels, num_classes=num_classes)
 
         meta_info = few_shot_manager.get_support_shots_metadata(model_id=model_id)
         meta_info["num_classes"] = num_classes
@@ -135,6 +125,31 @@ class FDALSelector:
 
         self._anchors = anchors
         return self._anchors
+
+    def compute_anchors_from_support(
+        self,
+        support_features: torch.Tensor,
+        support_labels: torch.Tensor,
+        num_classes: int,
+        fallback_anchors: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        keys = support_features.to(device=self.device, dtype=torch.float32)
+        labels = support_labels.to(device=self.device, dtype=torch.long)
+        dim = int(keys.shape[1])
+        if fallback_anchors is not None:
+            anchors = fallback_anchors.to(device=self.device, dtype=torch.float32).clone()
+        else:
+            anchors = torch.zeros((num_classes, dim), dtype=torch.float32, device=self.device)
+
+        for c in range(num_classes):
+            mask = labels == c
+            if mask.any():
+                mean_vec = keys[mask].mean(dim=0)
+                norm = torch.clamp(mean_vec.norm(dim=-1, keepdim=True), min=1e-8)
+                anchors[c] = mean_vec / norm
+            elif fallback_anchors is None:
+                logger.warning(f"Class {c} has no support shots for visual anchor computation.")
+        return anchors
 
     def optimize_perturbation_batch(
         self,
