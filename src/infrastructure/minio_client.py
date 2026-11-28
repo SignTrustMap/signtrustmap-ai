@@ -1,5 +1,6 @@
 from pathlib import Path
 from typing import Optional, Tuple
+from urllib.parse import urlparse
 
 import boto3
 from botocore.client import Config
@@ -11,8 +12,49 @@ from src.core.config import settings
 class MinIOClient:
     """Small S3-compatible adapter used by the inference engine."""
 
+    _CATALOG_PREFIXES = ("support_shots/", "representative/", "svg/")
+    _KNOWN_BUCKETS = (
+        "stm-catalog-images",
+        "stm-sign-crops",
+        "stm-raw-videos",
+        "stm-gpx-logs",
+        "stm-revalidation-evidence",
+    )
+
     def __init__(self) -> None:
         self._s3_client = None
+
+    def _get_endpoint_url(self) -> str:
+        endpoint = (settings.MINIO_ENDPOINT or "").strip().rstrip("/")
+        if not endpoint:
+            raise RuntimeError("MinIO endpoint must be configured")
+        if not endpoint.startswith(("http://", "https://")):
+            scheme = "https" if settings.MINIO_SECURE else "http"
+            endpoint = f"{scheme}://{endpoint}"
+        return endpoint
+
+    def resolve_s3_location(self, s3_key: str) -> Tuple[str, str]:
+        clean = (s3_key or "").strip()
+        if not clean:
+            raise ValueError("s3_key must be a non-empty string")
+        if clean.startswith(("http://", "https://")):
+            path = urlparse(clean).path.lstrip("/")
+            parts = path.split("/", 1)
+            if len(parts) == 2:
+                return parts[0], parts[1]
+            return settings.MINIO_OUTPUT_BUCKET, path
+        clean = clean.lstrip("/")
+        parts = clean.split("/", 1)
+        if len(parts) == 2 and parts[0] in self._KNOWN_BUCKETS:
+            return parts[0], parts[1]
+        if clean.startswith(self._CATALOG_PREFIXES):
+            return settings.MINIO_CATALOG_BUCKET, clean
+        return settings.MINIO_OUTPUT_BUCKET, clean
+
+    def build_public_url(self, s3_key: str) -> str:
+        bucket, object_key = self.resolve_s3_location(s3_key)
+        endpoint = self._get_endpoint_url()
+        return f"{endpoint}/{bucket}/{object_key}"
 
     def is_configured(self) -> bool:
         return bool(settings.MINIO_ENDPOINT and settings.MINIO_ACCESS_KEY and settings.MINIO_SECRET_KEY)

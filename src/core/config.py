@@ -15,6 +15,7 @@ class Settings(BaseSettings):
     MINIO_SECRET_KEY: Optional[str] = None
     MINIO_SECURE: bool = False
     MINIO_OUTPUT_BUCKET: str = "stm-sign-crops"
+    MINIO_CATALOG_BUCKET: str = "stm-catalog-images"
     # Compatibility alias for existing runtime configuration files.
     MINIO_BUCKET: str = "stm-sign-crops"
     INTERNAL_API_TOKEN: str = "stm_internal_secret_dev"

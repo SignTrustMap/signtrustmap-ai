@@ -429,13 +429,13 @@ class FewShotSupportManager:
             class_index_to_id = {r[1]: r[0] for r in class_rows}
 
             cand_stmt = (
-                select(CandidateEmbedding.candidate_id, CandidateEmbedding.embedding)
+                select(CandidateEmbedding.candidate_id, CandidateEmbedding.embedding, CandidateEmbedding.s3_key)
                 .order_by(CandidateEmbedding.created_at.asc())
             )
             cand_rows = session.execute(cand_stmt).fetchall()
 
             supp_stmt = (
-                select(ModelClass.class_index, SupportShot.role, SupportShot.embedding)
+                select(ModelClass.class_index, SupportShot.role, SupportShot.embedding, SupportShot.s3_key)
                 .join(ModelClass, SupportShot.class_id == ModelClass.id)
                 .where(SupportShot.model_id == base_model_id)
                 .order_by(ModelClass.class_index, SupportShot.id)
@@ -456,29 +456,34 @@ class FewShotSupportManager:
             if cid_str in verified_map:
                 sc = verified_map[cid_str].get("sign_code")
                 if sc in sign_code_to_class:
+                    if not r[2]:
+                        raise ValueError(f"Missing s3_key for verified candidate {cid_str}")
                     c_id, c_idx = sign_code_to_class[sc]
                     matched_candidates.append({
                         "candidate_id": cid_str,
                         "class_id": c_id,
                         "class_index": c_idx,
                         "embedding": np.array(r[1], dtype=np.float32),
+                        "s3_key": r[2],
                     })
 
         if sample_limit is not None and sample_limit > 0:
             matched_candidates = matched_candidates[:sample_limit]
 
-        baseline_anchors: Dict[int, List[np.ndarray]] = {r[1]: [] for r in class_rows}
-        baseline_medoids: Dict[int, List[np.ndarray]] = {r[1]: [] for r in class_rows}
-        for c_idx, role, emb in supp_rows:
+        baseline_anchors: Dict[int, List[Tuple[np.ndarray, str]]] = {r[1]: [] for r in class_rows}
+        baseline_medoids: Dict[int, List[Tuple[np.ndarray, str]]] = {r[1]: [] for r in class_rows}
+        for c_idx, role, emb, shot_s3_key in supp_rows:
+            if not shot_s3_key:
+                raise ValueError(f"Missing s3_key for baseline support shot in class_index={c_idx}")
             arr = np.array(emb, dtype=np.float32)
             if role == "ANCHOR":
-                baseline_anchors[c_idx].append(arr)
+                baseline_anchors[c_idx].append((arr, shot_s3_key))
             else:
-                baseline_medoids[c_idx].append(arr)
+                baseline_medoids[c_idx].append((arr, shot_s3_key))
 
-        cand_by_class: Dict[int, List[np.ndarray]] = {r[1]: [] for r in class_rows}
+        cand_by_class: Dict[int, List[Tuple[np.ndarray, str]]] = {r[1]: [] for r in class_rows}
         for item in matched_candidates:
-            cand_by_class[item["class_index"]].append(item["embedding"])
+            cand_by_class[item["class_index"]].append((item["embedding"], item["s3_key"]))
 
         target_shots = shots_per_class or 16
         target_anchors = num_anchors or 4
@@ -487,18 +492,13 @@ class FewShotSupportManager:
         final_support_keys: List[np.ndarray] = []
         final_support_labels: List[int] = []
         final_shots_metadata: List[Tuple[int, str, str, List[float]]] = []
-        class_index_to_code = {r[1]: r[2] for r in class_rows}
 
         for c_idx in sorted(class_index_to_id.keys()):
-            sign_code = class_index_to_code.get(c_idx, f"CLASS_{c_idx}")
-            shot_idx = 0
             anchors = baseline_anchors.get(c_idx, [])[:target_anchors]
-            for a in anchors:
-                shot_idx += 1
-                s3_key = f"support_shots/{sign_code}/sample_{shot_idx:02d}.jpg"
-                final_support_keys.append(a)
+            for a_emb, a_s3_key in anchors:
+                final_support_keys.append(a_emb)
                 final_support_labels.append(c_idx)
-                final_shots_metadata.append((c_idx, "ANCHOR", s3_key, a.tolist()))
+                final_shots_metadata.append((c_idx, "ANCHOR", a_s3_key, a_emb.tolist()))
 
             medoid_pool = baseline_medoids.get(c_idx, []) + cand_by_class.get(c_idx, [])
             if not medoid_pool:
@@ -507,7 +507,7 @@ class FewShotSupportManager:
             if len(medoid_pool) <= target_medoids:
                 chosen_medoids = medoid_pool
             else:
-                med_arr = np.array(medoid_pool)
+                med_arr = np.array([m_emb for m_emb, _ in medoid_pool])
                 norm = np.linalg.norm(med_arr, axis=1, keepdims=True)
                 med_norm = med_arr / np.clip(norm, 1e-8, None)
                 rng = np.random.RandomState(42)
@@ -533,12 +533,10 @@ class FewShotSupportManager:
                         chosen_indices.append(idx)
                 chosen_medoids = [medoid_pool[i] for i in chosen_indices[:target_medoids]]
 
-            for m in chosen_medoids:
-                shot_idx += 1
-                s3_key = f"support_shots/{sign_code}/sample_{shot_idx:02d}.jpg"
-                final_support_keys.append(m)
+            for m_emb, m_s3_key in chosen_medoids:
+                final_support_keys.append(m_emb)
                 final_support_labels.append(c_idx)
-                final_shots_metadata.append((c_idx, "MEDOID", s3_key, m.tolist()))
+                final_shots_metadata.append((c_idx, "MEDOID", m_s3_key, m_emb.tolist()))
 
         keys_tensor = torch.tensor(np.array(final_support_keys), device=dev, dtype=torch.float32)
         labels_tensor = torch.tensor(final_support_labels, device=dev, dtype=torch.long)

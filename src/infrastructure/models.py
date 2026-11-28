@@ -209,7 +209,7 @@ class SupportShot(Base):
     model_id = Column(Integer, ForeignKey("model_versions.id", ondelete="CASCADE"), nullable=False)
     class_id = Column(Integer, ForeignKey("model_classes.id", ondelete="CASCADE"), nullable=False)
     role = Column(String(20), nullable=False, default="MEDOID")
-    s3_key = Column(String(255), nullable=False)
+    s3_key = Column(String(500), nullable=False)
     embedding = Column(Vector(512), nullable=False)
     created_at = Column(
         DateTime(timezone=True),
@@ -239,6 +239,7 @@ class EvaluationEmbedding(Base):
     model_id = Column(Integer, ForeignKey("model_versions.id", ondelete="CASCADE"), nullable=False)
     class_id = Column(Integer, ForeignKey("model_classes.id", ondelete="CASCADE"), nullable=False)
     split = Column(String(10), nullable=False)
+    s3_key = Column(String(500), nullable=True)
     embedding = Column(Vector(512), nullable=False)
     created_at = Column(
         DateTime(timezone=True),
