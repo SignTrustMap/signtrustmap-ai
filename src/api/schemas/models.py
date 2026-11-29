@@ -155,7 +155,7 @@ class ClassifierPoolStatus(BaseModel):
     total_verified_crops_in_ai_db: int = Field(0, description="Total verified candidate crops stored in Jetson AI database", examples=[489])
     new_verified_crops_since_active_model: int = Field(0, description="Verified crops added since the active model version was built", examples=[489])
     affected_classes_count: int = Field(0, description="Number of distinct classes represented in the verified pool", examples=[42])
-    min_samples_threshold: int = Field(100, description="Minimum recommended verified samples before triggering classifier rebuild", examples=[100])
+    min_samples_threshold: int = Field(50, description="Minimum recommended verified samples before triggering classifier rebuild", examples=[50])
     is_eligible_for_rebuild: bool = Field(False, description="True if verified pool size meets or exceeds the minimum threshold", examples=[True])
     current_hyperparams: dict = Field(default_factory=dict, description="Current hyperparameters for TIMO training (alpha, beta, shots_per_class, etc.)")
 

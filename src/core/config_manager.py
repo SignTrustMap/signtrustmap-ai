@@ -90,7 +90,7 @@ class ConfigManager:
                 "aggregation": "avg",
                 "no_detection_score": 0.0,
                 "min_samples_detector": 50,
-                "min_samples_classifier": 100,
+                "min_samples_classifier": 50,
                 "discrepancy_thresh": 0.5,
                 "auto_trigger_retrain": True,
                 "r3_cec_k_neighbors": 5,

@@ -90,7 +90,7 @@ class FeedbackProcessor:
 
         triggered_tasks = []
         min_batch_detector = int(config_manager.get("active_learning.min_samples_detector", 50))
-        min_batch_classifier = int(config_manager.get("active_learning.min_samples_classifier", 100))
+        min_batch_classifier = int(config_manager.get("active_learning.min_samples_classifier", 50))
 
         if should_auto_trigger:
             if counts["detector"]["pending"] >= min_batch_detector:

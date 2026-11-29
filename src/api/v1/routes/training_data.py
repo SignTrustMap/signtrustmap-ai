@@ -124,7 +124,7 @@ async def get_training_data_status(db: AsyncSession = Depends(get_async_db)):
         if count_based_new > new_verified_crops:
             new_verified_crops = count_based_new
 
-    cfg_cls_thresh = int(config_manager.get("active_learning.min_samples_classifier", 100))
+    cfg_cls_thresh = int(config_manager.get("active_learning.min_samples_classifier", 50))
     cfg_det_thresh = int(config_manager.get("active_learning.min_samples_detector", 50))
 
     timo_cfg = config_manager.get("timo", {})
