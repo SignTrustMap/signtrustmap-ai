@@ -14,7 +14,6 @@ from sqlalchemy.orm import Session
 import torch
 
 from src.core.config import settings
-from src.core.model_manager import model_manager
 from src.infrastructure.db import sync_engine
 from src.infrastructure.minio_client import minio_client
 from src.infrastructure.models import CandidateEmbedding
@@ -55,6 +54,8 @@ def compute_embedding_from_s3_key(s3_key: str) -> Optional[np.ndarray]:
         return None
 
     try:
+        from src.core.model_manager import model_manager
+
         pil_img = Image.open(BytesIO(raw_bytes)).convert("RGB")
         clf = model_manager.get_classifier()
         with torch.no_grad():
