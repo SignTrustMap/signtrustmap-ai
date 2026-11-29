@@ -1,15 +1,22 @@
+from datetime import datetime, timezone
+from io import BytesIO
 import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
 from loguru import logger
+import numpy as np
+from PIL import Image
 import requests
-from sqlalchemy import update
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
+import torch
 
 from src.core.config import settings
+from src.core.model_manager import model_manager
 from src.infrastructure.db import sync_engine
+from src.infrastructure.minio_client import minio_client
 from src.infrastructure.models import CandidateEmbedding
 
 
@@ -28,8 +35,40 @@ def _verified_cache_path() -> Path:
     return base_dir / "working" / "data" / "verified_signs_cache.json"
 
 
+def compute_embedding_from_s3_key(s3_key: str) -> Optional[np.ndarray]:
+    """Downloads a raster image from MinIO/HTTP and computes its normalized MobileCLIP embedding."""
+    clean_key = (s3_key or "").strip().lstrip("/")
+    if not clean_key or clean_key.lower().endswith(".svg"):
+        return None
+
+    raw_bytes = minio_client.get_object_bytes(clean_key) if minio_client.is_configured() else None
+    if raw_bytes is None:
+        try:
+            public_url = minio_client.build_public_url(clean_key)
+            resp = requests.get(public_url, timeout=10)
+            if resp.status_code == 200:
+                raw_bytes = resp.content
+        except Exception as e:
+            logger.warning(f"HTTP fallback failed for '{clean_key}': {e}")
+
+    if not raw_bytes:
+        return None
+
+    try:
+        pil_img = Image.open(BytesIO(raw_bytes)).convert("RGB")
+        clf = model_manager.get_classifier()
+        with torch.no_grad():
+            img_tensor = clf.preprocess(pil_img).unsqueeze(0).to(clf.device)
+            feats = clf.model.encode_image(img_tensor)
+            feats = feats / torch.clamp(feats.norm(dim=-1, keepdim=True), min=1e-8)
+            return feats.squeeze(0).detach().cpu().numpy().astype(np.float32)
+    except Exception as e:
+        logger.warning(f"Failed to compute embedding for '{clean_key}': {e}")
+        return None
+
+
 def sync_verified_candidates_from_backend(timeout: int = 15) -> Dict[str, Any]:
-    """Fetches verified candidates from NestJS backend and updates local cache and DB keys."""
+    """Fetches verified candidates from NestJS backend and updates local cache and DB rows."""
     base_url = (settings.BACKEND_API_URL or "").strip().rstrip("/")
     if not base_url:
         return {"synced": False, "reason": "BACKEND_API_URL is not configured"}
@@ -50,24 +89,29 @@ def sync_verified_candidates_from_backend(timeout: int = 15) -> Dict[str, Any]:
         return {"synced": False, "reason": str(e)}
 
     new_cache: Dict[str, Any] = {}
-    s3_updates: List[Dict[str, str]] = []
+    synced_rows: List[Dict[str, Any]] = []
     for item in items:
         cid = str(item.get("candidateId") or "").strip()
         sign_code = item.get("signCode")
         if not cid or not sign_code:
             continue
         s3_key = _normalize_s3_key(item.get("s3Key"))
+        verified_at_str = item.get("verifiedAt")
         new_cache[cid] = {
             "sign_code": sign_code,
             "sign_type_id": item.get("signTypeId"),
             "name_vi": item.get("nameVi"),
             "name_en": item.get("nameEn"),
             "category": item.get("category"),
-            "verified_at": item.get("verifiedAt"),
+            "verified_at": verified_at_str,
             "s3_key": s3_key,
         }
         if s3_key:
-            s3_updates.append({"candidate_id": cid, "s3_key": s3_key})
+            synced_rows.append({
+                "candidate_id": cid,
+                "s3_key": s3_key,
+                "verified_at": verified_at_str,
+            })
 
     cache_path = _verified_cache_path()
     cache_path.parent.mkdir(parents=True, exist_ok=True)
@@ -77,25 +121,49 @@ def sync_verified_candidates_from_backend(timeout: int = 15) -> Dict[str, Any]:
     tmp_path.replace(cache_path)
 
     updated_db_rows = 0
-    if s3_updates:
+    inserted_db_rows = 0
+    if synced_rows:
         with Session(sync_engine) as session:
-            for row in s3_updates:
-                res = session.execute(
-                    update(CandidateEmbedding)
-                    .where(CandidateEmbedding.candidate_id == row["candidate_id"])
-                    .values(s3_key=row["s3_key"])
-                )
-                updated_db_rows += res.rowcount or 0
+            existing_cids = {
+                str(r[0])
+                for r in session.execute(select(CandidateEmbedding.candidate_id)).all()
+            }
+            for row in synced_rows:
+                cid = row["candidate_id"]
+                if cid in existing_cids:
+                    res = session.execute(
+                        update(CandidateEmbedding)
+                        .where(CandidateEmbedding.candidate_id == cid)
+                        .values(s3_key=row["s3_key"])
+                    )
+                    updated_db_rows += res.rowcount or 0
+                else:
+                    emb_arr = compute_embedding_from_s3_key(row["s3_key"])
+                    if emb_arr is not None:
+                        created_dt = datetime.now(timezone.utc)
+                        if row["verified_at"]:
+                            try:
+                                created_dt = datetime.fromisoformat(row["verified_at"].replace("Z", "+00:00"))
+                            except ValueError:
+                                pass
+                        session.add(CandidateEmbedding(
+                            candidate_id=cid,
+                            s3_key=row["s3_key"],
+                            embedding=emb_arr.tolist(),
+                            created_at=created_dt,
+                        ))
+                        inserted_db_rows += 1
             session.commit()
 
     logger.info(
         f"Synced {len(new_cache)} verified candidates from backend "
-        f"(updated {updated_db_rows} CandidateEmbedding s3_key rows)"
+        f"(updated={updated_db_rows}, embedded_new={inserted_db_rows})"
     )
     return {
         "synced": True,
         "total_verified": len(new_cache),
         "updated_db_rows": updated_db_rows,
+        "inserted_db_rows": inserted_db_rows,
     }
 
 

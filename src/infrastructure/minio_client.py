@@ -121,5 +121,15 @@ class MinIOClient:
             logger.error(f"Failed to download '{bucket_name}/{object_name}' from MinIO: {e}")
             return False
 
+    def get_object_bytes(self, s3_key: str) -> Optional[bytes]:
+        try:
+            bucket_name, object_name = self.resolve_s3_location(s3_key)
+            s3 = self._get_client()
+            response = s3.get_object(Bucket=bucket_name, Key=object_name)
+            return response["Body"].read()
+        except Exception as e:
+            logger.warning(f"Failed to read '{s3_key}' bytes from MinIO: {e}")
+            return None
+
 
 minio_client = MinIOClient()

@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 import torch
 
 from src.core.backend_sync import (
+    compute_embedding_from_s3_key,
     fetch_catalog_support_shots_from_backend,
     sync_verified_candidates_from_backend,
 )
@@ -554,6 +555,10 @@ class FewShotSupportManager:
                 for cs in cat_shots:
                     sk = cs["s3_key"].lstrip("/")
                     emb_arr = known_embs_by_s3_key.get(sk)
+                    if emb_arr is None:
+                        emb_arr = compute_embedding_from_s3_key(sk)
+                        if emb_arr is not None:
+                            known_embs_by_s3_key[sk] = emb_arr
                     if emb_arr is None:
                         continue
                     if cs["role"] == "ANCHOR" or cs["is_pinned"]:

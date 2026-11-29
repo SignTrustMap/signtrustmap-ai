@@ -20,7 +20,8 @@ from src.api.schemas.models import (
 from src.core.evaluator import evaluator
 from src.core.few_shot_manager import few_shot_manager
 from src.infrastructure.db import get_async_db
-from src.infrastructure.models import ModelEvaluationMetric, ModelVersion
+from src.infrastructure.minio_client import minio_client
+from src.infrastructure.models import ModelClass, ModelEvaluationMetric, ModelVersion, SupportShot
 
 router = APIRouter(tags=["Classifier MLOps"])
 
@@ -111,6 +112,55 @@ async def get_classifier_evaluation(version_id: int, db: AsyncSession = Depends(
         metrics=metric_items,
         phases=version.phases or [],
     )
+
+
+@router.get("/active/support-shots")
+async def get_active_classifier_support_shots(
+    sign_code: Optional[str] = Query(None, description="Optional sign code filter (e.g. P.102)"),
+    db: AsyncSession = Depends(get_async_db),
+):
+    v_stmt = (
+        select(ModelVersion)
+        .where(ModelVersion.model_type == "CLASSIFIER", ModelVersion.is_active == True)
+        .order_by(ModelVersion.id.desc())
+    )
+    v_res = await db.execute(v_stmt)
+    active_ver = v_res.scalars().first()
+    if not active_ver:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No active classifier version found",
+        )
+
+    stmt = (
+        select(ModelClass.sign_code, ModelClass.class_index, SupportShot.id, SupportShot.role, SupportShot.s3_key)
+        .join(ModelClass, SupportShot.class_id == ModelClass.id)
+        .where(SupportShot.model_id == active_ver.id)
+        .order_by(ModelClass.class_index.asc(), SupportShot.id.asc())
+    )
+    if sign_code:
+        stmt = stmt.where(ModelClass.sign_code == sign_code)
+
+    res = await db.execute(stmt)
+    rows = res.fetchall()
+    shots = [
+        {
+            "id": str(shot_id),
+            "sign_code": sc,
+            "class_index": c_idx,
+            "role": role,
+            "s3_key": sk,
+            "image_url": minio_client.build_public_url(sk) if sk else None,
+            "source": "verified_candidate" if (sk or "").startswith("candidates/") else "baseline",
+        }
+        for sc, c_idx, shot_id, role, sk in rows
+    ]
+    return {
+        "version_id": active_ver.id,
+        "version_tag": active_ver.version_tag,
+        "total_shots": len(shots),
+        "shots": shots,
+    }
 
 
 @router.get("/versions/{version_id}/support-diff", response_model=ClassifierSupportDiffResponse)
