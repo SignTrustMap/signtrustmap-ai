@@ -40,8 +40,10 @@ def compute_embedding_from_s3_key(s3_key: str) -> Optional[np.ndarray]:
     if not clean_key or clean_key.lower().endswith(".svg"):
         return None
 
-    raw_bytes = minio_client.get_object_bytes(clean_key) if minio_client.is_configured() else None
-    if raw_bytes is None:
+    if minio_client.is_configured():
+        raw_bytes = minio_client.get_object_bytes(clean_key)
+    else:
+        raw_bytes = None
         try:
             public_url = minio_client.build_public_url(clean_key)
             resp = requests.get(public_url, timeout=10)

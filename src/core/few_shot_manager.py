@@ -546,27 +546,41 @@ class FewShotSupportManager:
             known_embs_by_s3_key[f"{settings.MINIO_OUTPUT_BUCKET}/{norm_key}"] = item["embedding"]
 
         if catalog_shots_by_code:
+            existing_catalog_keys = minio_client.list_bucket_keys(settings.MINIO_CATALOG_BUCKET)
+            failed_s3_keys = set()
             for sc, (_, c_idx) in sign_code_to_class.items():
                 cat_shots = catalog_shots_by_code.get(sc)
                 if not cat_shots:
                     continue
                 cat_anchors: List[Tuple[np.ndarray, str]] = []
                 cat_medoids: List[Tuple[np.ndarray, str]] = []
+                seen_keys = set()
                 for cs in cat_shots:
                     sk = cs["s3_key"].lstrip("/")
+                    if sk in seen_keys or sk in failed_s3_keys:
+                        continue
+                    seen_keys.add(sk)
                     emb_arr = known_embs_by_s3_key.get(sk)
                     if emb_arr is None:
+                        if existing_catalog_keys is not None:
+                            bucket, obj_key = minio_client.resolve_s3_location(sk)
+                            if bucket == settings.MINIO_CATALOG_BUCKET and obj_key not in existing_catalog_keys:
+                                failed_s3_keys.add(sk)
+                                continue
                         emb_arr = compute_embedding_from_s3_key(sk)
                         if emb_arr is not None:
                             known_embs_by_s3_key[sk] = emb_arr
+                        else:
+                            failed_s3_keys.add(sk)
                     if emb_arr is None:
                         continue
                     if cs["role"] == "ANCHOR" or cs["is_pinned"]:
                         cat_anchors.append((emb_arr, sk))
                     else:
                         cat_medoids.append((emb_arr, sk))
-                if cat_anchors or cat_medoids:
+                if cat_anchors:
                     baseline_anchors[c_idx] = cat_anchors
+                if cat_medoids:
                     baseline_medoids[c_idx] = cat_medoids
 
         cand_by_class: Dict[int, List[Tuple[np.ndarray, str]]] = {r[1]: [] for r in class_rows}

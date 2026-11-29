@@ -131,5 +131,20 @@ class MinIOClient:
             logger.warning(f"Failed to read '{s3_key}' bytes from MinIO: {e}")
             return None
 
+    def list_bucket_keys(self, bucket_name: str, prefix: str = "") -> Optional[set]:
+        if not self.is_configured():
+            return None
+        try:
+            s3 = self._get_client()
+            paginator = s3.get_paginator("list_objects_v2")
+            keys = set()
+            for page in paginator.paginate(Bucket=bucket_name, Prefix=prefix):
+                for obj in page.get("Contents", []):
+                    keys.add(obj["Key"])
+            return keys
+        except Exception as e:
+            logger.warning(f"Failed to list keys in '{bucket_name}/{prefix}': {e}")
+            return None
+
 
 minio_client = MinIOClient()

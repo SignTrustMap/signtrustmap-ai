@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+import re
 from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from loguru import logger
@@ -102,6 +103,26 @@ async def get_training_data_status(db: AsyncSession = Depends(get_async_db)):
                     affected_codes.add(sc)
         except Exception:
             continue
+
+    active_cls_used_samples: Optional[int] = None
+    if active_cls and active_cls.phases:
+        for phase in active_cls.phases:
+            if isinstance(phase, dict) and phase.get("phase") == "PREPARING_DATASET":
+                details = phase.get("details") or {}
+                if "new_verified_samples" in details:
+                    active_cls_used_samples = int(details["new_verified_samples"])
+                    break
+    elif active_cls and active_cls.version_tag == "mobileclip_s2":
+        active_cls_used_samples = 0
+    elif active_cls and active_cls.note:
+        note_match = re.search(r"(\d+)\s+samples", active_cls.note)
+        if note_match:
+            active_cls_used_samples = int(note_match.group(1))
+
+    if active_cls_used_samples is not None:
+        count_based_new = max(0, total_verified - active_cls_used_samples)
+        if count_based_new > new_verified_crops:
+            new_verified_crops = count_based_new
 
     cfg_cls_thresh = int(config_manager.get("active_learning.min_samples_classifier", 100))
     cfg_det_thresh = int(config_manager.get("active_learning.min_samples_detector", 50))
