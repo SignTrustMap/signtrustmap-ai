@@ -18,6 +18,7 @@ from src.api.schemas.models import (
     RemovedClassDiffItem,
     TrainingDataStatusResponse,
 )
+from src.core.backend_sync import sync_verified_candidates_from_backend
 from src.core.config_manager import config_manager
 from src.infrastructure.db import get_async_db
 from src.infrastructure.models import (
@@ -52,6 +53,17 @@ def _load_verified_cache() -> Dict[str, Any]:
         except Exception as e:
             logger.warning(f"Failed to read verified cache: {e}")
     return {}
+
+
+@router.post("/sync")
+async def sync_training_data_from_backend():
+    result = sync_verified_candidates_from_backend()
+    if not result.get("synced"):
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Failed to sync training data from backend: {result.get('reason', 'unknown error')}",
+        )
+    return result
 
 
 @router.get("/status", response_model=TrainingDataStatusResponse)

@@ -2,6 +2,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import re
 import time
 from typing import Any, Dict, List, Optional, Tuple
 import cv2
@@ -12,6 +13,10 @@ from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 import torch
 
+from src.core.backend_sync import (
+    fetch_catalog_support_shots_from_backend,
+    sync_verified_candidates_from_backend,
+)
 from src.core.config import settings
 from src.core.config_manager import ConfigManager
 from src.core.evaluator import evaluator
@@ -28,6 +33,36 @@ from src.infrastructure.models import (
 )
 
 config_manager = ConfigManager()
+
+
+def _resolve_unique_classifier_version_tag(session: Session, requested_tag: str) -> str:
+    """Returns a unique classifier version_tag, auto-incrementing minor version on collision."""
+    existing_tags = {
+        row[0]
+        for row in session.execute(
+            select(ModelVersion.version_tag).where(ModelVersion.model_type == "CLASSIFIER")
+        ).all()
+    }
+    if requested_tag not in existing_tags:
+        return requested_tag
+
+    tag_pattern = re.compile(r"^(.*-v)(\d+)\.(\d+)$")
+    match = tag_pattern.match(requested_tag)
+    if match:
+        prefix, major, max_minor = match.group(1), match.group(2), int(match.group(3))
+        for tag in existing_tags:
+            tag_match = tag_pattern.match(tag)
+            if tag_match and tag_match.group(1) == prefix and tag_match.group(2) == major:
+                max_minor = max(max_minor, int(tag_match.group(3)))
+        next_minor = max_minor + 1
+        while f"{prefix}{major}.{next_minor}" in existing_tags:
+            next_minor += 1
+        return f"{prefix}{major}.{next_minor}"
+
+    suffix = 2
+    while f"{requested_tag}-{suffix}" in existing_tags:
+        suffix += 1
+    return f"{requested_tag}-{suffix}"
 
 
 def compute_sharpness(img_bgr: np.ndarray) -> float:
@@ -416,6 +451,9 @@ class FewShotSupportManager:
         base_dir = Path(__file__).resolve().parent.parent.parent
         dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 
+        sync_verified_candidates_from_backend()
+        catalog_shots_by_code = fetch_catalog_support_shots_from_backend()
+
         cache_map_file = base_dir / "working" / "data" / "verified_signs_cache.json"
         verified_map: Dict[str, Any] = {}
         if cache_map_file.exists():
@@ -423,6 +461,11 @@ class FewShotSupportManager:
                 verified_map = json.load(f)
 
         with Session(sync_engine) as session:
+            resolved_tag = _resolve_unique_classifier_version_tag(session, version_tag)
+            if resolved_tag != version_tag:
+                logger.warning(f"Requested version_tag '{version_tag}' already exists; auto-incremented to '{resolved_tag}'")
+                version_tag = resolved_tag
+
             active_ver = (
                 session.query(ModelVersion)
                 .filter(ModelVersion.model_type == "CLASSIFIER", ModelVersion.is_active == True)
@@ -483,14 +526,43 @@ class FewShotSupportManager:
 
         baseline_anchors: Dict[int, List[Tuple[np.ndarray, str]]] = {r[1]: [] for r in class_rows}
         baseline_medoids: Dict[int, List[Tuple[np.ndarray, str]]] = {r[1]: [] for r in class_rows}
+        known_embs_by_s3_key: Dict[str, np.ndarray] = {}
         for c_idx, role, emb, shot_s3_key in supp_rows:
             if not shot_s3_key:
                 raise ValueError(f"Missing s3_key for baseline support shot in class_index={c_idx}")
             arr = np.array(emb, dtype=np.float32)
+            norm_key = shot_s3_key.lstrip("/")
+            known_embs_by_s3_key[norm_key] = arr
+            known_embs_by_s3_key[f"{settings.MINIO_CATALOG_BUCKET}/{norm_key}"] = arr
             if role == "ANCHOR":
                 baseline_anchors[c_idx].append((arr, shot_s3_key))
             else:
                 baseline_medoids[c_idx].append((arr, shot_s3_key))
+
+        for item in matched_candidates:
+            norm_key = item["s3_key"].lstrip("/")
+            known_embs_by_s3_key[norm_key] = item["embedding"]
+            known_embs_by_s3_key[f"{settings.MINIO_OUTPUT_BUCKET}/{norm_key}"] = item["embedding"]
+
+        if catalog_shots_by_code:
+            for sc, (_, c_idx) in sign_code_to_class.items():
+                cat_shots = catalog_shots_by_code.get(sc)
+                if not cat_shots:
+                    continue
+                cat_anchors: List[Tuple[np.ndarray, str]] = []
+                cat_medoids: List[Tuple[np.ndarray, str]] = []
+                for cs in cat_shots:
+                    sk = cs["s3_key"].lstrip("/")
+                    emb_arr = known_embs_by_s3_key.get(sk)
+                    if emb_arr is None:
+                        continue
+                    if cs["role"] == "ANCHOR" or cs["is_pinned"]:
+                        cat_anchors.append((emb_arr, sk))
+                    else:
+                        cat_medoids.append((emb_arr, sk))
+                if cat_anchors or cat_medoids:
+                    baseline_anchors[c_idx] = cat_anchors
+                    baseline_medoids[c_idx] = cat_medoids
 
         cand_by_class: Dict[int, List[Tuple[np.ndarray, str]]] = {r[1]: [] for r in class_rows}
         for item in matched_candidates:

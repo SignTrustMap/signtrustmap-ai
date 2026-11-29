@@ -18,6 +18,7 @@ class Settings(BaseSettings):
     MINIO_CATALOG_BUCKET: str = "stm-catalog-images"
     # Compatibility alias for existing runtime configuration files.
     MINIO_BUCKET: str = "stm-sign-crops"
+    BACKEND_API_URL: Optional[str] = "http://localhost:3000"
     INTERNAL_API_TOKEN: str = "stm_internal_secret_dev"
     DATABASE_URL: str = "postgresql+asyncpg://stm_ai_user:stm_ai_password@localhost:5432/signtrustmap_ai"
     SYNC_DATABASE_URL: str = "postgresql+psycopg://stm_ai_user:stm_ai_password@localhost:5432/signtrustmap_ai"
