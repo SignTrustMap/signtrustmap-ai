@@ -1,12 +1,11 @@
 import asyncio
-import json
 from fastapi import APIRouter, Request
 from fastapi.responses import StreamingResponse
 from loguru import logger
 from src.infrastructure.system_metrics import metrics_collector
 from src.infrastructure.health import get_health_status
 from src.infrastructure.schema_exporter import export_schema_dict
-from src.api.schemas.system import SystemMetricsResponse, HealthResponse, DatabaseSchemaResponse
+from src.api.schemas.system import HealthResponse, DatabaseSchemaResponse
 
 router = APIRouter(tags=["System"])
 
@@ -15,12 +14,6 @@ router = APIRouter(tags=["System"])
 async def health_check():
     logger.debug("Executing system and dependency health check.")
     return await asyncio.to_thread(get_health_status)
-
-
-@router.get("/metrics", response_model=SystemMetricsResponse)
-async def get_system_metrics():
-    logger.trace("Serving system metrics snapshot.")
-    return metrics_collector.collect_metrics()
 
 
 @router.get("/stream")

@@ -37,29 +37,6 @@ class SingleDetectionScoreResponse(BaseModel):
     aggregation_method: str = Field(..., description="Aggregation method applied", examples=["avg"])
 
 
-class BatchDetectionScoreRequest(BaseModel):
-    object_names: List[str] = Field(..., description="List of object names / paths in MinIO storage", examples=[["vid-task-111/sign_1.jpg", "vid-task-111/sign_2.jpg"]])
-    top_k: Optional[int] = Field(None, description="Top K samples to return (-1 for all)", examples=[20])
-    strategy: Optional[str] = Field(None, description="Active learning scoring strategy", examples=["least_confidence"])
-    aggregation_method: Optional[str] = Field("avg", description="Box score aggregation method (avg, max, min, sum)", examples=["avg"])
-    conf_threshold: Optional[float] = Field(None, description="Detection confidence threshold", ge=0.01, le=1.0, examples=[0.6])
-
-
-class BatchSampleScore(BaseModel):
-    object_name: str = Field(..., description="Object name in MinIO storage", examples=["vid-task-111/sign_1.jpg"])
-    score: float = Field(..., description="Aggregated active learning score for the image", examples=[0.385])
-    total_detections: int = Field(..., description="Total bounding boxes detected", examples=[1])
-    detections: List[DetectionBoxScore] = Field(..., description="List of detected boxes with scores")
-
-
-class BatchDetectionScoreResponse(BaseModel):
-    total_evaluated: int = Field(..., description="Total images successfully evaluated", examples=[2])
-    top_k_returned: int = Field(..., description="Number of top samples returned", examples=[2])
-    strategy: str = Field(..., description="Strategy used for scoring", examples=["least_confidence"])
-    aggregation_method: str = Field(..., description="Aggregation method applied", examples=["avg"])
-    ranked_samples: List[BatchSampleScore] = Field(..., description="Ranked samples sorted descending by score")
-
-
 class StrategyInfoResponse(BaseModel):
     strategies: List[str] = Field(..., description="List of supported scoring strategies", examples=[["least_confidence"]])
     aggregation_methods: List[str] = Field(..., description="List of supported aggregation methods", examples=[["avg", "max", "min", "sum"]])
@@ -108,106 +85,6 @@ class ALFeedbackResponse(BaseModel):
     correct_count: int = Field(..., description="Samples verified as correct (TRUE)", examples=[0])
     dataset_counts: DatasetCounts
     triggered_retrain: List[str] = Field(..., description="List of models where retrain was triggered", examples=[["detector"]])
-
-
-class DatasetStatusResponse(BaseModel):
-    status: str = Field("SUCCESS", description="Operation status")
-    dataset_counts: DatasetCounts
-
-
-class TrainTriggerRequest(BaseModel):
-    target: str = Field("classifier", description="Model target to retrain (detector, classifier, clip)", examples=["classifier"])
-    dry_run: Optional[bool] = Field(False, description="Simulate retrain without moving samples to trained state")
-
-
-class TrainTriggerResponse(BaseModel):
-    status: str = Field(..., description="Retrain trigger status (SUCCESS, SKIPPED, FAILED)", examples=["SUCCESS"])
-    target: str = Field(..., description="Target model retrained", examples=["classifier"])
-    sample_count: int = Field(..., description="Number of samples included in retraining", examples=[100])
-    new_weights: Optional[str] = Field(None, description="Generated updated weights identifier")
-    dry_run: bool = Field(False, description="Whether this was a dry run")
-    message: Optional[str] = Field(None, description="Optional message details")
-    error: Optional[str] = Field(None, description="Error message if failed")
-class ActiveLearningRecordItem(BaseModel):
-    id: Optional[int] = None
-    candidate_id: str
-    model_id: Optional[int] = None
-    class_id: Optional[int] = None
-    box_xyxy: Optional[List[float]] = None
-    detect_confidence: Optional[float] = None
-    classify_confidence: Optional[float] = None
-    strategy: str = "fdal"
-    acquisition_score: float
-    flip_count: int = 0
-    flip_classes: List[int] = Field(default_factory=list)
-    calibrated_entropy: float = 0.0
-    created_at: Optional[str] = None
-
-
-class ActiveLearningRecordBatchRequest(BaseModel):
-    items: List[ActiveLearningRecordItem] = Field(..., min_length=1)
-
-
-ActiveLearningSelectionItem = ActiveLearningRecordItem
-
-
-class ScoreCandidatesRequest(BaseModel):
-    candidate_ids: List[str] = Field(..., min_length=1, description="List of candidate UUID strings to score")
-    strategy: Optional[str] = Field("fdal", description="Scoring strategy to apply (fdal or r3_cec)")
-    save_db: Optional[bool] = Field(True, description="Whether to persist scores to active_learning_records")
-
-
-class ScoredCandidateItem(BaseModel):
-    candidate_id: str
-    class_id: int
-    acquisition_score: float
-    flip_count: int = 0
-    flip_classes: List[int] = Field(default_factory=list)
-    calibrated_entropy: float = 0.0
-    detect_confidence: Optional[float] = None
-    classify_confidence: Optional[float] = None
-    box_xyxy: Optional[List[float]] = None
-
-
-class ScoreCandidatesResponse(BaseModel):
-    total: int
-    strategy: str
-    candidates: List[ScoredCandidateItem]
-
-
-class SelectCandidatesRequest(BaseModel):
-    run_id: str = Field(..., description="Unique ID of the daily AL selection run")
-    candidate_ids: List[str] = Field(..., description="Pool of candidate UUID strings to select from")
-    query_budget: int = Field(..., ge=0, description="Target query budget K (number of samples to select)")
-    labeled_counts: Optional[dict] = Field(None, description="Dictionary mapping class ID (str or int) to verified sample count")
-    shortlist_factor: Optional[int] = Field(3, ge=1, description="Shortlist multiplier factor M = min(shortlist_factor * K, N)")
-    top_n_prior: Optional[int] = Field(5, ge=1, description="Top-N samples per class for CEC contextual prior calculation")
-    save_db: Optional[bool] = Field(True, description="Whether to persist selection metadata into DB")
-
-
-class SelectedCandidateItem(BaseModel):
-    candidate_id: str
-    predicted_class_id: int
-    acquisition_score: float
-    uncertainty_utility: float
-    residual_priority: float
-    cluster_id: int
-    tri_rank_res: Optional[int] = None
-    tri_rank_info: Optional[int] = None
-    tri_rank_rep: Optional[int] = None
-    aggregate_rank: Optional[int] = None
-    selection_status: str
-
-
-class SelectCandidatesResponse(BaseModel):
-    run_id: str
-    total_pool_size: int
-    shortlist_size: int
-    query_budget: int
-    selected_count: int
-    selected_candidates: List[SelectedCandidateItem]
-
-ActiveLearningSelectionBatchRequest = ActiveLearningRecordBatchRequest
 
 
 class ALBenchmarkRunRequest(BaseModel):

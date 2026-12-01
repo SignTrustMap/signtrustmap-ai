@@ -1,45 +1,23 @@
-from typing import Optional, List
-from uuid import UUID
-from fastapi import APIRouter, Header, HTTPException, Query, status, Depends
+from typing import Optional
+from fastapi import APIRouter, Header, HTTPException, Query, status
 from fastapi.responses import JSONResponse, StreamingResponse
-import torch
 from loguru import logger
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.infrastructure.db import get_async_db
-from src.infrastructure.models import ActiveLearningRecord, CandidateEmbedding
 from src.core.config import settings
 from src.core.model_manager import model_manager
 from src.core.few_shot_manager import few_shot_manager
 from src.core.active_learning.detection_scorer import al_engine
-from src.core.active_learning.store import al_store
 from src.core.active_learning.feedback_processor import feedback_processor
-from src.core.active_learning.retrain import trigger_retrain
 from src.core.active_learning.benchmark_runner import al_benchmark_runner
-from src.core.active_learning.hybrid_selector import hybrid_al_selector
 from src.api.schemas.active_learning import (
     ALBenchmarkResponse,
     ALBenchmarkRunRequest,
     ALBenchmarkRunStatusResponse,
     SingleDetectionScoreRequest,
     SingleDetectionScoreResponse,
-    BatchDetectionScoreRequest,
-    BatchDetectionScoreResponse,
     StrategyInfoResponse,
     ALFeedbackRequest,
     ALFeedbackResponse,
-    DatasetStatusResponse,
-    TrainTriggerRequest,
-    TrainTriggerResponse,
-    ActiveLearningRecordItem,
-    ActiveLearningRecordBatchRequest,
-    ActiveLearningSelectionItem,
-    ActiveLearningSelectionBatchRequest,
-    ScoreCandidatesRequest,
-    ScoreCandidatesResponse,
-    SelectCandidatesRequest,
-    SelectCandidatesResponse,
 )
 
 router = APIRouter(tags=["Active Learning"])
@@ -70,30 +48,6 @@ async def score_single_detection(request: SingleDetectionScoreRequest):
         )
 
 
-@router.post("/detection/score/batch", response_model=BatchDetectionScoreResponse)
-async def score_batch_detections(request: BatchDetectionScoreRequest):
-    logger.info(f"Received batch detection scoring request for {len(request.object_names)} object(s)")
-    if not request.object_names:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="object_names list must not be empty.",
-        )
-    try:
-        return al_engine.score_batch(
-            object_names=request.object_names,
-            top_k=request.top_k,
-            strategy=request.strategy,
-            aggregation_method=request.aggregation_method,
-            conf_threshold=request.conf_threshold,
-        )
-    except Exception as e:
-        logger.error(f"Batch detection scoring failed: {e}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Batch scoring failed: {str(e)}",
-        )
-
-
 @router.get("/strategies", response_model=StrategyInfoResponse)
 async def get_supported_strategies():
     logger.debug("Retrieving supported Active Learning strategies and aggregation methods.")
@@ -119,40 +73,6 @@ async def ingest_active_learning_feedback(request: ALFeedbackRequest):
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Feedback processing failed: {str(e)}",
-        )
-
-
-@router.get("/dataset/status", response_model=DatasetStatusResponse)
-async def get_dataset_status():
-    logger.debug("Retrieving Active Learning dataset status.")
-    try:
-        counts = al_store.get_counts()
-        return {
-            "status": "SUCCESS",
-            "dataset_counts": counts,
-        }
-    except Exception as e:
-        logger.error(f"Failed to fetch dataset status: {e}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Could not retrieve dataset status: {str(e)}",
-        )
-
-
-@router.post("/train/trigger", response_model=TrainTriggerResponse)
-async def trigger_model_retrain(request: TrainTriggerRequest):
-    logger.info(f"Received explicit retraining trigger for target='{request.target}' (dry_run={request.dry_run})")
-    try:
-        result = await trigger_retrain(
-            target=request.target,
-            dry_run=bool(request.dry_run),
-        )
-        return result
-    except Exception as e:
-        logger.error(f"Retraining trigger failed for '{request.target}': {e}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Retraining execution failed: {str(e)}",
         )
 
 
@@ -191,123 +111,6 @@ async def rebuild_classifier_weights(
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"TIMO classifier rebuild failed: {str(e)}",
-        )
-
-
-@router.post("/records", status_code=status.HTTP_201_CREATED)
-@router.post("/selections", status_code=status.HTTP_201_CREATED)
-async def record_active_learning_records(
-    request: ActiveLearningRecordBatchRequest,
-    db: AsyncSession = Depends(get_async_db),
-):
-    try:
-        count = 0
-        for item in request.items:
-            cid = UUID(item.candidate_id) if isinstance(item.candidate_id, str) else item.candidate_id
-            rec = ActiveLearningRecord(
-                candidate_id=cid,
-                model_id=item.model_id,
-                class_id=item.class_id,
-                box_xyxy=item.box_xyxy,
-                detect_confidence=item.detect_confidence,
-                classify_confidence=item.classify_confidence,
-                strategy=item.strategy,
-                acquisition_score=item.acquisition_score,
-                flip_count=item.flip_count,
-                flip_classes=item.flip_classes,
-                calibrated_entropy=item.calibrated_entropy,
-            )
-            db.add(rec)
-            count += 1
-        await db.commit()
-        return {"status": "SUCCESS", "count": count}
-    except Exception as e:
-        await db.rollback()
-        logger.error(f"Failed to record AL records: {e}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to record AL records: {str(e)}",
-        )
-
-
-@router.get("/records", response_model=List[ActiveLearningRecordItem])
-@router.get("/selections", response_model=List[ActiveLearningRecordItem])
-async def list_active_learning_records(
-    limit: int = 50,
-    offset: int = 0,
-    strategy: Optional[str] = None,
-    db: AsyncSession = Depends(get_async_db),
-):
-    stmt = select(ActiveLearningRecord).order_by(ActiveLearningRecord.id.desc())
-    if strategy:
-        stmt = stmt.where(ActiveLearningRecord.strategy == strategy)
-    stmt = stmt.limit(min(limit, 500)).offset(offset)
-    result = await db.execute(stmt)
-    records = result.scalars().all()
-    return [
-        ActiveLearningRecordItem(
-            id=r.id,
-            candidate_id=str(r.candidate_id),
-            model_id=r.model_id,
-            class_id=r.class_id,
-            box_xyxy=r.box_xyxy,
-            detect_confidence=r.detect_confidence,
-            classify_confidence=r.classify_confidence,
-            strategy=r.strategy,
-            acquisition_score=r.acquisition_score,
-            flip_count=r.flip_count,
-            flip_classes=r.flip_classes or [],
-            calibrated_entropy=r.calibrated_entropy,
-            created_at=r.created_at.isoformat() if r.created_at else None,
-        )
-        for r in records
-    ]
-
-
-@router.post("/score-candidates", response_model=ScoreCandidatesResponse)
-async def score_candidates_endpoint(request: ScoreCandidatesRequest):
-    logger.info(f"Received candidate scoring request for {len(request.candidate_ids)} candidates (strategy={request.strategy})")
-    try:
-        scored = hybrid_al_selector.score_candidates_by_ids(
-            candidate_ids=request.candidate_ids,
-            strategy=request.strategy or "fdal",
-            save_db=bool(request.save_db),
-        )
-        return {
-            "total": len(scored),
-            "strategy": request.strategy or "fdal",
-            "candidates": scored,
-        }
-    except Exception as e:
-        logger.error(f"Scoring candidates failed: {e}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Scoring candidates failed: {str(e)}",
-        )
-
-
-@router.post("/select-candidates", response_model=SelectCandidatesResponse)
-async def select_candidates_endpoint(request: SelectCandidatesRequest):
-    logger.info(
-        f"Received candidate selection request for run_id='{request.run_id}', "
-        f"pool={len(request.candidate_ids)}, budget={request.query_budget}"
-    )
-    try:
-        res = hybrid_al_selector.select_candidates(
-            run_id=request.run_id,
-            candidate_ids=request.candidate_ids,
-            query_budget=request.query_budget,
-            labeled_counts=request.labeled_counts,
-            shortlist_factor=request.shortlist_factor or 3,
-            top_n_prior=request.top_n_prior or 5,
-            save_db=bool(request.save_db),
-        )
-        return res
-    except Exception as e:
-        logger.error(f"Selecting candidates failed: {e}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Selecting candidates failed: {str(e)}",
         )
 
 

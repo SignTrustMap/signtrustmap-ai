@@ -243,11 +243,6 @@ async def process_submission(
     response_model=EarlyClassificationResponse,
     summary="Run early classification for revalidated or changed sign images",
 )
-@router.post(
-    "/classify",
-    response_model=EarlyClassificationResponse,
-    summary="Direct sign classification alias",
-)
 async def early_classification(
     request: EarlyClassificationRequest,
     internal_token: Optional[str] = Header(None, alias="X-Internal-Token"),

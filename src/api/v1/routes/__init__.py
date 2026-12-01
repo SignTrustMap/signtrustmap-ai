@@ -1,7 +1,6 @@
 from src.api.v1.routes import (
     active_learning,
     classifier,
-    classes,
     config,
     detector,
     inference,
@@ -13,7 +12,6 @@ from src.api.v1.routes import (
 __all__ = [
     "active_learning",
     "classifier",
-    "classes",
     "config",
     "detector",
     "inference",

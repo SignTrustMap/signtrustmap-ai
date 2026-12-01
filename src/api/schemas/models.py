@@ -13,68 +13,9 @@ class DetectorLoadResponse(BaseModel):
     message: str = Field(..., description="Status description detail", examples=["Detector model successfully loaded."])
 
 
-class ClassifierLoadRequest(BaseModel):
-    weights_name: str = Field(..., description="Weights filename in weights/classifiers/ to load into memory", examples=["yolo26n_classifier.engine"])
-
-
-class ClassifierLoadResponse(BaseModel):
-    status: str = Field(..., description="Load status", examples=["LOADED"])
-    loaded_classifier: str = Field(..., description="Filename of classifier currently loaded in memory", examples=["yolo26n_classifier.engine"])
-    format: str = Field(..., description="Format of loaded classifier (pt, onnx, engine)", examples=["engine"])
-    message: str = Field(..., description="Status description detail", examples=["Classifier model successfully loaded."])
-
-
 class DetectorUnloadResponse(BaseModel):
     status: str = Field(..., description="Unload status", examples=["UNLOADED", "ALREADY_UNLOADED"])
     message: str = Field(..., description="Status detail", examples=["Detector model successfully unloaded."])
-
-
-class ClassifierUnloadResponse(BaseModel):
-    status: str = Field(..., description="Unload status", examples=["UNLOADED", "ALREADY_UNLOADED"])
-    message: str = Field(..., description="Status detail", examples=["Classifier model successfully unloaded."])
-
-
-class AllModelsUnloadResponse(BaseModel):
-    status: str = Field(..., description="Unload status", examples=["UNLOADED", "ALREADY_UNLOADED"])
-    message: str = Field(..., description="Status detail", examples=["All models unloaded and memory reclaimed."])
-
-
-class DetectorExportRequest(BaseModel):
-    weights_name: str = Field(..., description="Detector weights filename in weights/detectors/", examples=["yolo26n_vtsdb_mtsd_dfg.pt"])
-    format: str = Field("engine", description="Export target format: 'onnx', 'engine', or 'all'", examples=["engine"])
-    half: bool = Field(True, description="Enable FP16 half precision")
-    device: int = Field(0, description="GPU device index")
-    workspace: int = Field(1, description="TensorRT workspace limit in GB", ge=1, le=4)
-    dynamic: bool = Field(False, description="Enable dynamic axes for ONNX/Engine")
-    opset: int = Field(18, description="ONNX opset version")
-    callback_url: Optional[str] = Field(None, description="Optional webhook URL to receive callback upon completion", examples=["http://api-gateway:8000/webhook/model-exported"])
-
-
-class ClassifierExportRequest(BaseModel):
-    weights_name: str = Field(..., description="Classifier weights filename in weights/classifiers/", examples=["yolo26n_classifier.pt"])
-    format: str = Field("engine", description="Export target format: 'onnx', 'engine', or 'all'", examples=["engine"])
-    half: bool = Field(True, description="Enable FP16 half precision")
-    device: int = Field(0, description="GPU device index")
-    workspace: int = Field(1, description="TensorRT workspace limit in GB", ge=1, le=4)
-    dynamic: bool = Field(False, description="Enable dynamic axes for ONNX/Engine")
-    opset: int = Field(18, description="ONNX opset version")
-    callback_url: Optional[str] = Field(None, description="Optional webhook URL to receive callback upon completion", examples=["http://api-gateway:8000/webhook/model-exported"])
-
-
-class ModelExportResponse(BaseModel):
-    task_id: str = Field(..., description="Unique task ID for tracking export progress", examples=["export-task-550e8400"])
-    status: str = Field(..., description="Initial task status", examples=["PROCESSING"])
-    message: str = Field(..., description="Status message detail", examples=["Model export job started."])
-
-
-class ModelExportStatusResponse(BaseModel):
-    task_id: str = Field(..., description="Unique task identifier")
-    status: str = Field(..., description="Export status: PROCESSING, COMPLETED, or FAILED")
-    weights_name: str = Field(..., description="Source weights name")
-    format: str = Field(..., description="Requested export format")
-    exported_files: List[str] = Field(default_factory=list, description="List of exported file paths")
-    error: Optional[str] = Field(None, description="Error detail if export failed")
-    duration_seconds: Optional[float] = Field(None, description="Total execution duration in seconds")
 
 
 class ModelExportWebhookPayload(BaseModel):
@@ -135,18 +76,6 @@ class ModelVersionItem(BaseModel):
     note: Optional[str] = Field(None, description="Descriptive audit note or training details", examples=["Auto-rebuild with verified samples"])
     created_at: Optional[str] = Field(None, description="ISO 8601 creation timestamp", examples=["2026-11-15T14:00:00Z"])
     phases: List[RebuildPhaseItem] = Field(default_factory=list, description="Recorded rebuild pipeline phases")
-
-
-class ModelVersionSyncRequest(BaseModel):
-    id: int = Field(..., description="Model version ID to sync", examples=[2])
-    model_type: str = Field(..., description="Model type (CLASSIFIER or DETECTOR)", examples=["CLASSIFIER"])
-    version_tag: str = Field(..., description="Version tag string", examples=["classifier-v2.1"])
-    is_active: bool = Field(False, description="Active status flag")
-    note: Optional[str] = Field(None, description="Optional note")
-
-
-class ModelVersionActivateRequest(BaseModel):
-    id: int = Field(..., description="Model version ID to activate/deploy", examples=[2])
 
 
 class ClassifierPoolStatus(BaseModel):
