@@ -23,7 +23,7 @@ from src.core.config_manager import config_manager
 from src.core.few_shot_manager import few_shot_manager
 from src.infrastructure.db import sync_engine
 from src.infrastructure.minio_client import minio_client
-from src.infrastructure.models import TextEmbedding, ModelClass
+from src.infrastructure.models import TextEmbedding, ModelClass, ModelVersion
 
 
 class TensorRTVisualRunner:
@@ -220,6 +220,26 @@ class SignClassifier:
         cache_dir.mkdir(parents=True, exist_ok=True)
         return cache_dir / "timo.pt"
 
+    def _get_active_classifier_model_id(self) -> int:
+        try:
+            with Session(sync_engine) as session:
+                active = (
+                    session.query(ModelVersion.id)
+                    .filter(ModelVersion.model_type == "CLASSIFIER", ModelVersion.is_active == True)
+                    .order_by(ModelVersion.id.desc())
+                    .first()
+                )
+                if active:
+                    return int(active[0])
+        except Exception as e:
+            logger.warning(f"Could not resolve active classifier model_id: {e}")
+        return 2
+
+    def reload_classes(self) -> None:
+        class_manager.load_classes()
+        self._class_map = class_manager.get_classes_map()
+        self._class_ids = sorted(self._class_map.keys())
+
     def _is_timo_cache_valid(self, cache_path: Path) -> bool:
         if not cache_path.exists():
             return False
@@ -233,7 +253,11 @@ class SignClassifier:
             meta = ckpt.get("meta")
             if not meta:
                 return False
-            db_meta = few_shot_manager.get_support_shots_metadata(model_id=2)
+            active_model_id = self._get_active_classifier_model_id()
+            if meta.get("model_id") != active_model_id:
+                logger.info(f"TIMO cache model_id ({meta.get('model_id')}) differs from active ({active_model_id}). Invalidation triggered.")
+                return False
+            db_meta = few_shot_manager.get_support_shots_metadata(model_id=active_model_id)
             if db_meta["sample_count"] > 0:
                 if meta.get("sample_count") != db_meta["sample_count"] or meta.get("max_id") != db_meta["max_id"]:
                     logger.info("TIMO cache metadata differs from database. Invalidation triggered.")
@@ -255,11 +279,13 @@ class SignClassifier:
             except Exception as e:
                 logger.warning(f"Failed to load TIMO classifier weights from {cache_path}: {e}")
 
-        logger.info("Building TIMO classifier from database support...")
+        active_model_id = self._get_active_classifier_model_id()
+        logger.info(f"Building TIMO classifier from database support (model_id={active_model_id})...")
         try:
             built_path = few_shot_manager.build_and_save_timo_classifier(
                 output_path=str(cache_path),
                 device=self.device,
+                model_id=active_model_id,
             )
             ckpt = torch.load(built_path, map_location=self.device)
             return ckpt["weights"].to(device=self.device, dtype=torch.float32), ckpt["bias"].to(device=self.device, dtype=torch.float32)
@@ -273,13 +299,25 @@ class SignClassifier:
     def get_timo_parameters(self) -> Tuple[torch.Tensor, torch.Tensor]:
         return self.timo_weights, self.timo_bias
 
-    def hot_reload_timo(self, timo_weights: torch.Tensor, timo_bias: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    def hot_reload_timo(
+        self,
+        timo_weights: torch.Tensor,
+        timo_bias: torch.Tensor,
+        model_id: Optional[int] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
         cache_path = self._get_timo_cache_path()
+        self.reload_classes()
         self.timo_weights = timo_weights.to(device=self.device, dtype=torch.float32)
         self.timo_bias = timo_bias.to(device=self.device, dtype=torch.float32)
+        active_model_id = model_id if model_id is not None else self._get_active_classifier_model_id()
+        meta_info = few_shot_manager.get_support_shots_metadata(model_id=active_model_id)
+        meta_info["num_classes"] = int(self.timo_weights.shape[1])
         try:
-            torch.save({"weights": self.timo_weights.cpu(), "bias": self.timo_bias.cpu()}, cache_path)
-            logger.info(f"Updated and saved TIMO classifier to {cache_path}")
+            torch.save(
+                {"weights": self.timo_weights.cpu(), "bias": self.timo_bias.cpu(), "meta": meta_info},
+                cache_path,
+            )
+            logger.info(f"Updated and saved TIMO classifier to {cache_path} (model_id={active_model_id}, num_classes={meta_info['num_classes']})")
         except Exception as e:
             logger.error(f"Failed to persist TIMO classifier to {cache_path}: {e}")
         return self.timo_weights, self.timo_bias
@@ -387,20 +425,21 @@ class SignClassifier:
 
         return torch.cat(features_list, dim=0)
 
-    def _save_text_embeddings_to_db(self, text_features: torch.Tensor, model_id: int = 2) -> None:
+    def _save_text_embeddings_to_db(self, text_features: torch.Tensor, model_id: Optional[int] = None) -> None:
+        target_model_id = model_id if model_id is not None else self._get_active_classifier_model_id()
         try:
             feats_np = text_features.cpu().float().numpy()
             with Session(sync_engine) as session:
-                stmt_map = select(ModelClass.class_index, ModelClass.id).where(ModelClass.model_id == model_id)
+                stmt_map = select(ModelClass.class_index, ModelClass.id).where(ModelClass.model_id == target_model_id)
                 class_map = {row[0]: row[1] for row in session.execute(stmt_map).fetchall()}
                 for idx in range(len(feats_np)):
                     if idx in class_map:
                         cid = class_map[idx]
-                        existing = session.query(TextEmbedding).filter_by(model_id=model_id, class_id=cid).first()
+                        existing = session.query(TextEmbedding).filter_by(model_id=target_model_id, class_id=cid).first()
                         if existing:
                             existing.embedding = feats_np[idx]
                         else:
-                            session.add(TextEmbedding(model_id=model_id, class_id=cid, embedding=feats_np[idx]))
+                            session.add(TextEmbedding(model_id=target_model_id, class_id=cid, embedding=feats_np[idx]))
                 session.commit()
             logger.info("Persisted text embeddings to AI database.")
         except Exception as e:
@@ -410,18 +449,19 @@ class SignClassifier:
         self._class_map = class_manager.get_classes_map()
         self._class_ids = sorted(self._class_map.keys())
         expected_count = len(self._class_ids)
+        active_model_id = self._get_active_classifier_model_id()
 
         try:
             with Session(sync_engine) as session:
                 stmt = (
                     select(ModelClass.class_index, TextEmbedding.embedding)
                     .join(ModelClass, TextEmbedding.class_id == ModelClass.id)
-                    .where(TextEmbedding.model_id == 2)
+                    .where(TextEmbedding.model_id == active_model_id)
                     .order_by(ModelClass.class_index)
                 )
                 rows = session.execute(stmt).fetchall()
-                if len(rows) == expected_count:
-                    logger.debug(f"Loaded {len(rows)} text embeddings from database")
+                if len(rows) == expected_count and expected_count > 0:
+                    logger.debug(f"Loaded {len(rows)} text embeddings from database (model_id={active_model_id})")
                     embs = [np.array(r[1], dtype=np.float32) for r in rows]
                     text_features = torch.tensor(np.array(embs), dtype=torch.float32, device=self.device)
                     try:

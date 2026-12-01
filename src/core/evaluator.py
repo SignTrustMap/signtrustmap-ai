@@ -110,7 +110,7 @@ class Evaluator:
         confs_before, preds_before = probs_before.max(dim=-1)
         confs_after, preds_after = probs_after.max(dim=-1)
 
-        num_classes = int(logits_after.shape[-1])
+        num_classes = max(int(logits_before.shape[-1]), int(logits_after.shape[-1]))
         class_deltas = []
         for c in range(num_classes):
             mask_t = targets == c
@@ -305,9 +305,12 @@ class Evaluator:
         num_classes = logits.shape[-1]
         f1_list = []
         for c in range(num_classes):
-            tp = ((preds == c) & (targets == c)).sum().float()
-            fp = ((preds == c) & (targets != c)).sum().float()
-            fn = ((preds != c) & (targets == c)).sum().float()
+            target_mask = targets == c
+            if not target_mask.any():
+                continue
+            tp = ((preds == c) & target_mask).sum().float()
+            fp = ((preds == c) & (~target_mask)).sum().float()
+            fn = ((preds != c) & target_mask).sum().float()
             prec = tp / (tp + fp + 1e-8)
             rec = tp / (tp + fn + 1e-8)
             f1 = 2.0 * prec * rec / (prec + rec + 1e-8)

@@ -1,9 +1,20 @@
+import json
 from pathlib import Path
-from typing import Dict, Any, List
+from types import SimpleNamespace
+from typing import Any, Dict, List
+from unittest.mock import MagicMock
+
 import numpy as np
 import pytest
+import torch
 from loguru import logger
+
+import src.core.few_shot_manager as fsm_module
+import src.core.model_manager as mm_module
+from src.core.class_manager import ClassManager
+from src.core.evaluator import Evaluator
 from src.core.few_shot_manager import FewShotSupportManager, compute_sharpness
+from src.infrastructure.models import ModelClass, SupportShot, TextEmbedding
 
 
 def test_ai_fs_01_compute_sharpness():
@@ -60,4 +71,250 @@ def test_ai_fs_04_default_configurations():
     assert timo_cfg["alpha"] > 0
     assert 0.0 < timo_cfg["beta"] <= 1.0
     logger.info("AI-FS-04 verified: Support manager configurations match expected defaults.")
+
+
+def test_ai_fs_05_resolve_unique_class_name():
+    used = {"No entry", "One way street"}
+    meta = {
+        "I.407b": {"name_en": "One way street"},
+        "W.999": {"name_en": "X" * 120},
+    }
+    name1 = FewShotSupportManager._resolve_unique_class_name("I.407b", meta, used, 100)
+    assert name1 == "One way street (I.407b)"
+    assert len(name1) <= 100
+
+    name2 = FewShotSupportManager._resolve_unique_class_name("W.999", meta, used, 101)
+    assert len(name2) == 100
+
+    name3 = FewShotSupportManager._resolve_unique_class_name("Z.001", {}, used, 102)
+    assert name3 == "Z.001"
+
+
+def test_ai_fs_06_evaluator_ignores_zero_support_new_classes():
+    ev = Evaluator(device="cpu")
+    logits = torch.tensor([
+        [10.0, 0.0, -5.0],
+        [0.0, 10.0, -5.0],
+    ])
+    targets = torch.tensor([0, 1], dtype=torch.long)
+    metrics = ev.compute_metrics(logits, targets)
+    assert metrics["top1_accuracy"] == 100.0
+    assert metrics["macro_f1"] == 1.0
+
+
+def test_ai_fs_07_evaluator_compare_mismatched_class_counts(monkeypatch: pytest.MonkeyPatch):
+    ev = Evaluator(device="cpu")
+    features = torch.tensor([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]])
+    targets = torch.tensor([0, 1], dtype=torch.long)
+    monkeypatch.setattr(
+        ev,
+        "load_evaluation_dataset_with_meta",
+        lambda split="TEST": ([1, 2], ["a.jpg", "b.jpg"], features, targets),
+    )
+
+    w_old = torch.eye(4, 2)
+    b_old = torch.zeros(2)
+    w_new = torch.zeros(4, 3)
+    w_new[0, 2] = 10.0
+    w_new[1, 1] = 10.0
+    b_new = torch.zeros(3)
+
+    comp = ev.compare_classifier_weights(
+        weights_before=w_new,
+        bias_before=b_new,
+        weights_after=w_old,
+        bias_after=b_old,
+        class_meta={0: ("P.102", "No entry"), 1: ("P.103a", "No cars"), 2: ("I.407b", "One way")},
+    )
+    assert comp["sample_count"] == 2
+    assert any(d["pred_class_index"] == 2 for d in comp["confusion_diffs"])
+
+
+def test_ai_fs_08_rebuild_expands_new_classes_with_ai_prompt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    manager = FewShotSupportManager()
+    manager.config = SimpleNamespace(
+        classifier_prompt_template="ai setting prompt of {} sign.",
+        get=lambda key, default=None: default,
+    )
+
+    fake_base = tmp_path / "repo"
+    (fake_base / "working" / "data").mkdir(parents=True)
+    (fake_base / "configs").mkdir(parents=True)
+    (fake_base / "configs" / "vietnam_traffic_sign_catalog.json").write_text("[]", encoding="utf-8")
+
+    verified_cache = {
+        "cand-1": {
+            "sign_code": "I.407b",
+            "name_en": "One way street",
+            "name_vi": "Đường một chiều",
+            "category": "INDICATION",
+            "s3_key": "candidates/sub1/c1.jpg",
+        }
+    }
+    (fake_base / "working" / "data" / "verified_signs_cache.json").write_text(
+        json.dumps(verified_cache),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(fsm_module, "sync_verified_candidates_from_backend", lambda: {"synced": True})
+    monkeypatch.setattr(
+        fsm_module,
+        "fetch_catalog_support_shots_from_backend",
+        lambda: {
+            "W.245": [
+                {
+                    "s3_key": "catalog/support-shots/W.245.jpg",
+                    "role": "ANCHOR",
+                    "is_pinned": True,
+                    "is_primary": True,
+                    "sharpness": 50.0,
+                    "name_en": "Custom Warning",
+                    "name_vi": "Cảnh báo tùy chỉnh",
+                    "slug": "W.245",
+                    "prompt": "BE CUSTOM PROMPT SHOULD BE IGNORED",
+                }
+            ]
+        },
+    )
+
+    v0 = np.zeros(8, dtype=np.float32)
+    v0[0] = 1.0
+    v1 = np.zeros(8, dtype=np.float32)
+    v1[1] = 1.0
+    v2 = np.zeros(8, dtype=np.float32)
+    v2[2] = 1.0
+
+    monkeypatch.setattr(fsm_module.minio_client, "list_bucket_keys", lambda bucket: None)
+    monkeypatch.setattr(fsm_module, "compute_embedding_from_s3_key", lambda sk: v2)
+
+    captured_prompts: List[str] = []
+
+    class FakeClassifier:
+        def _encode_prompts(self, prompts: List[str]) -> torch.Tensor:
+            captured_prompts.extend(prompts)
+            vecs = []
+            for idx in range(len(prompts)):
+                vec = torch.zeros(8, dtype=torch.float32)
+                vec[idx + 1] = 1.0
+                vecs.append(vec)
+            return torch.stack(vecs, dim=0)
+
+    monkeypatch.setattr(mm_module.model_manager, "get_classifier", lambda: FakeClassifier())
+    monkeypatch.setattr(
+        fsm_module.evaluator,
+        "evaluate_and_persist",
+        lambda **kwargs: {"top1_accuracy": 95.0, "top5_accuracy": 100.0, "macro_f1": 0.95, "latency_ms": 1.0},
+    )
+    monkeypatch.setattr(fsm_module.evaluator, "get_metrics_for_model", lambda **kwargs: [])
+
+    saved_objects: List[Any] = []
+
+    class FakeQuery:
+        def __init__(self, result):
+            self._result = result
+
+        def filter(self, *args, **kwargs):
+            return self
+
+        def order_by(self, *args, **kwargs):
+            return self
+
+        def first(self):
+            return self._result
+
+        def update(self, *args, **kwargs):
+            return 1
+
+    class FakeSession:
+        def __init__(self, engine):
+            self._next_id = 100
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def query(self, model):
+            return FakeQuery(SimpleNamespace(id=2, version_tag="mobileclip_s2"))
+
+        def execute(self, stmt):
+            sql_text = str(stmt)
+            res = MagicMock()
+            if "FROM model_versions" in sql_text:
+                res.all.return_value = [("mobileclip_s2",)]
+            elif "FROM model_classes" in sql_text and "text_embeddings" not in sql_text and "support_shots" not in sql_text:
+                res.fetchall.return_value = [(10, 0, "P.102", "No entry")]
+            elif "FROM candidate_embeddings" in sql_text:
+                res.fetchall.return_value = [("cand-1", v1.tolist(), "candidates/sub1/c1.jpg")]
+            elif "FROM support_shots" in sql_text:
+                res.fetchall.return_value = [(0, "ANCHOR", v0.tolist(), "baseline/p102.jpg")]
+            elif "FROM text_embeddings" in sql_text:
+                res.fetchall.return_value = [(0, v0.tolist())]
+            else:
+                res.fetchall.return_value = []
+            return res
+
+        def add(self, obj):
+            if getattr(obj, "id", None) is None:
+                obj.id = self._next_id
+                self._next_id += 1
+            saved_objects.append(obj)
+
+        def flush(self):
+            return None
+
+        def commit(self):
+            return None
+
+    monkeypatch.setattr(fsm_module, "Session", FakeSession)
+    monkeypatch.setattr(fsm_module, "Path", lambda *args: fake_base / "src" / "core" / "few_shot_manager.py")
+
+    res = manager.rebuild_classifier_from_verified_candidates(version_tag="classifier-v2.2")
+    assert res["status"] == "SUCCESS"
+
+    saved_classes = [o for o in saved_objects if isinstance(o, ModelClass)]
+    assert [c.sign_code for c in saved_classes] == ["P.102", "I.407b", "W.245"]
+    assert [c.class_index for c in saved_classes] == [0, 1, 2]
+
+    assert captured_prompts == [
+        "ai setting prompt of One way street sign.",
+        "ai setting prompt of Custom Warning sign.",
+    ]
+
+    saved_texts = [o for o in saved_objects if isinstance(o, TextEmbedding)]
+    assert len(saved_texts) == 3
+
+    saved_shots = [o for o in saved_objects if isinstance(o, SupportShot)]
+    assert len(saved_shots) == 3
+
+    ckpt = torch.load(fake_base / "working" / "embeddings" / "timo_classifier-v2.2.pt", map_location="cpu")
+    assert ckpt["weights"].shape == (8, 3)
+    assert ckpt["meta"]["num_classes"] == 3
+
+
+def test_ai_fs_09_class_manager_resolves_new_class_metadata(tmp_path: Path):
+    cm = object.__new__(ClassManager)
+    cm._base_dir = tmp_path
+    cm._catalog_file = tmp_path / "vietnam_traffic_sign_catalog.json"
+    cm._catalog_meta_cache_file = tmp_path / "catalog_metadata_cache.json"
+    cm._verified_cache_file = tmp_path / "verified_signs_cache.json"
+    cm._catalog_file.write_text(
+        json.dumps([
+            {
+                "signCode": "I.407b",
+                "nameVi": "Đường một chiều",
+                "nameEn": "One way street",
+                "category": {"code": "INDICATION"},
+            }
+        ]),
+        encoding="utf-8",
+    )
+    meta = cm._load_sign_code_metadata()
+    assert meta["I.407b"]["standard_code"] == "I.407b"
+    assert meta["I.407b"]["name_vi"] == "Đường một chiều"
+    assert meta["I.407b"]["category"] == "INDICATION"
 

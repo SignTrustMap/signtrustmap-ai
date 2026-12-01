@@ -20,18 +20,68 @@ class ClassManager:
         self._classes_file = self._base_dir / "configs" / "classes.json"
         self._metadata_file = self._base_dir / "configs" / "sign_metadata.json"
         self._categories_file = self._base_dir / "configs" / "categories.json"
+        self._catalog_file = self._base_dir / "configs" / "vietnam_traffic_sign_catalog.json"
+        self._catalog_meta_cache_file = self._base_dir / "working" / "data" / "catalog_metadata_cache.json"
+        self._verified_cache_file = self._base_dir / "working" / "data" / "verified_signs_cache.json"
         self._classes: Dict[int, str] = {}
+        self._sign_codes: Dict[int, str] = {}
         self._metadata: Dict[int, Dict[str, Any]] = {}
         self._categories: List[Dict[str, Any]] = []
         self.load_classes()
 
+    def _load_sign_code_metadata(self) -> Dict[str, Dict[str, Any]]:
+        by_code: Dict[str, Dict[str, Any]] = {}
+        if self._catalog_file.exists():
+            try:
+                with open(self._catalog_file, "r", encoding="utf-8") as f:
+                    for item in json.load(f):
+                        sc = item.get("signCode")
+                        if not sc:
+                            continue
+                        cat_obj = item.get("category")
+                        cat_code = cat_obj.get("code") if isinstance(cat_obj, dict) else None
+                        by_code[sc] = {
+                            "category": cat_code,
+                            "name_vi": item.get("nameVi"),
+                            "name_en": item.get("nameEn"),
+                            "standard_code": sc,
+                        }
+            except Exception as e:
+                logger.warning(f"Failed to read catalog metadata file: {e}")
+
+        for cache_file in (self._verified_cache_file, self._catalog_meta_cache_file):
+            if not cache_file.exists():
+                continue
+            try:
+                with open(cache_file, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                entries = data.values() if isinstance(data, dict) else []
+                for entry in entries:
+                    if not isinstance(entry, dict):
+                        continue
+                    sc = entry.get("sign_code") or entry.get("standard_code")
+                    if not sc:
+                        continue
+                    existing = by_code.get(sc, {})
+                    by_code[sc] = {
+                        "category": entry.get("category") or existing.get("category"),
+                        "name_vi": entry.get("name_vi") or existing.get("name_vi"),
+                        "name_en": entry.get("name_en") or existing.get("name_en"),
+                        "standard_code": sc,
+                    }
+            except Exception as e:
+                logger.warning(f"Failed to read metadata cache {cache_file}: {e}")
+        return by_code
+
     def load_classes(self) -> None:
         db_loaded = False
+        self._sign_codes = {}
         try:
             with Session(sync_engine) as session:
                 active_classifier = (
                     session.query(ModelVersion)
                     .filter_by(model_type="CLASSIFIER", is_active=True)
+                    .order_by(ModelVersion.id.desc())
                     .first()
                 )
                 if active_classifier:
@@ -43,6 +93,11 @@ class ClassManager:
                     )
                     if db_classes:
                         self._classes = {r.class_index: r.class_name for r in db_classes}
+                        self._sign_codes = {
+                            r.class_index: r.sign_code
+                            for r in db_classes
+                            if r.sign_code
+                        }
                         db_loaded = True
                         logger.info(
                             f"Loaded {len(self._classes)} classes from AI Database for active classifier '{active_classifier.version_tag}'"
@@ -92,6 +147,19 @@ class ClassManager:
         else:
             self._metadata = {}
 
+        if self._sign_codes:
+            code_meta = self._load_sign_code_metadata()
+            for idx, sc in self._sign_codes.items():
+                meta = self._metadata.get(idx, {})
+                fallback = code_meta.get(sc, {})
+                if not meta or meta.get("standard_code") != sc:
+                    self._metadata[idx] = {
+                        "category": fallback.get("category") or meta.get("category"),
+                        "name_vi": fallback.get("name_vi") or meta.get("name_vi") or self._classes.get(idx),
+                        "name_en": fallback.get("name_en") or meta.get("name_en") or self._classes.get(idx),
+                        "standard_code": sc,
+                    }
+
         if self._categories_file.exists():
             try:
                 with open(self._categories_file, "r", encoding="utf-8") as f:
@@ -105,7 +173,8 @@ class ClassManager:
         else:
             self._categories = []
 
-        self.save_classes()
+        if not db_loaded:
+            self.save_classes()
 
     def save_classes(self) -> None:
         try:

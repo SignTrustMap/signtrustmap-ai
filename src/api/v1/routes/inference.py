@@ -119,6 +119,8 @@ def _perform_early_classification(
             signs = []
             best_class_id = None
             best_class_name = None
+            best_standard_code = None
+            best_name_vi = None
             best_confidence = 0.0
             best_detect_conf = None
             best_classify_conf = None
@@ -136,6 +138,8 @@ def _perform_early_classification(
                     all_predictions = c_res.get("all_predictions", [])
                     cid = (top1.get("class_id") if top1 else None) or c_res.get("class_id", item.get("class_id"))
                     cname = (top1.get("class_name") if top1 else None) or c_res.get("class_name", item.get("class_name"))
+                    std_code = top1.get("standard_code") if top1 else None
+                    n_vi = top1.get("name_vi") if top1 else None
                     c_conf = (top1.get("classify_confidence") if top1 else None) or c_res.get("classify_confidence", 0.0)
                     d_conf = item.get("confidence", 0.0)
                     conf = c_conf if c_conf > 0 else d_conf
@@ -144,6 +148,8 @@ def _perform_early_classification(
                         "track_id": None,
                         "class_id": cid,
                         "class_name": cname,
+                        "standard_code": std_code,
+                        "name_vi": n_vi,
                         "confidence": conf,
                         "detect_confidence": d_conf,
                         "classify_confidence": c_conf,
@@ -162,6 +168,8 @@ def _perform_early_classification(
                         best_confidence = conf
                         best_class_id = cid
                         best_class_name = cname
+                        best_standard_code = std_code
+                        best_name_vi = n_vi
                         best_detect_conf = d_conf
                         best_classify_conf = c_conf
                         best_top1 = top1
@@ -175,6 +183,8 @@ def _perform_early_classification(
                 best_all_predictions = c_res.get("all_predictions", [])
                 best_class_id = (best_top1.get("class_id") if best_top1 else None) or c_res.get("class_id")
                 best_class_name = (best_top1.get("class_name") if best_top1 else None) or c_res.get("class_name")
+                best_standard_code = best_top1.get("standard_code") if best_top1 else None
+                best_name_vi = best_top1.get("name_vi") if best_top1 else None
                 best_classify_conf = (best_top1.get("classify_confidence") if best_top1 else None) or c_res.get("classify_confidence", 0.0)
                 best_confidence = best_classify_conf
                 h, w = image.shape[:2]
@@ -183,6 +193,8 @@ def _perform_early_classification(
                     "track_id": None,
                     "class_id": best_class_id,
                     "class_name": best_class_name,
+                    "standard_code": best_standard_code,
+                    "name_vi": best_name_vi,
                     "confidence": best_confidence,
                     "detect_confidence": 0.0,
                     "classify_confidence": best_classify_conf,
@@ -201,6 +213,8 @@ def _perform_early_classification(
             "status": "CLASSIFIED" if best_class_id is not None else "UNKNOWN",
             "class_id": best_class_id,
             "class_name": best_class_name,
+            "standard_code": best_standard_code,
+            "name_vi": best_name_vi,
             "confidence": round(best_confidence, 4),
             "detect_confidence": round(best_detect_conf, 4) if best_detect_conf is not None else None,
             "classify_confidence": round(best_classify_conf, 4) if best_classify_conf is not None else None,

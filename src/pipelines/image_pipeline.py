@@ -82,6 +82,8 @@ def infer_image(
                 "track_id": None,
                 "class_id": class_id,
                 "class_name": class_name,
+                "standard_code": top1.get("standard_code") if top1 else None,
+                "name_vi": top1.get("name_vi") if top1 else None,
                 "confidence": confidence,
                 "detect_confidence": detection.get("detect_confidence", detection["confidence"]),
                 "classify_confidence": classify_confidence,

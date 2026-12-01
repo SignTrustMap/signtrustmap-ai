@@ -202,6 +202,9 @@ def fetch_catalog_support_shots_from_backend(timeout: int = 15) -> Optional[Dict
             "is_pinned": bool(item.get("isPinned", False)),
             "is_primary": bool(item.get("isPrimary", False)),
             "sharpness": item.get("sharpness"),
+            "name_en": item.get("nameEn"),
+            "name_vi": item.get("nameVi"),
+            "slug": item.get("slug"),
         })
 
     logger.info(f"Fetched catalog support shots for {len(grouped)} sign classes from backend")

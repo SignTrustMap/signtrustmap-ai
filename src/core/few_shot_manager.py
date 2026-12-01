@@ -18,6 +18,7 @@ from src.core.backend_sync import (
     fetch_catalog_support_shots_from_backend,
     sync_verified_candidates_from_backend,
 )
+from src.core.class_manager import class_manager
 from src.core.config import settings
 from src.core.config_manager import ConfigManager
 from src.core.evaluator import evaluator
@@ -327,18 +328,28 @@ class FewShotSupportManager:
 
         return w_timo, b_timo
 
-    def get_support_shots_metadata(self, model_id: int = 2) -> Dict[str, Any]:
+    def _resolve_active_classifier_id(self, session: Session, fallback: int = 2) -> int:
+        active = (
+            session.query(ModelVersion.id)
+            .filter(ModelVersion.model_type == "CLASSIFIER", ModelVersion.is_active == True)
+            .order_by(ModelVersion.id.desc())
+            .first()
+        )
+        return int(active[0]) if active else fallback
+
+    def get_support_shots_metadata(self, model_id: Optional[int] = None) -> Dict[str, Any]:
         try:
             with Session(sync_engine) as session:
+                target_model_id = model_id if model_id is not None else self._resolve_active_classifier_id(session)
                 res = session.query(
                     func.count(SupportShot.id),
                     func.coalesce(func.max(SupportShot.id), 0),
-                ).filter(SupportShot.model_id == model_id).first()
+                ).filter(SupportShot.model_id == target_model_id).first()
                 count, max_id = (res[0], res[1]) if res else (0, 0)
-                return {"sample_count": int(count), "max_id": int(max_id), "model_id": model_id}
+                return {"sample_count": int(count), "max_id": int(max_id), "model_id": target_model_id}
         except Exception as e:
             logger.warning(f"Could not load support shots metadata: {e}")
-            return {"sample_count": 0, "max_id": 0, "model_id": model_id}
+            return {"sample_count": 0, "max_id": 0, "model_id": model_id if model_id is not None else 2}
 
     def build_and_save_timo_classifier(
         self,
@@ -346,20 +357,23 @@ class FewShotSupportManager:
         text_embeddings_file: Optional[str] = None,
         output_path: Optional[str] = None,
         device: Optional[str] = None,
-        model_id: int = 2,
+        model_id: Optional[int] = None,
     ) -> Path:
         base_dir = Path(__file__).resolve().parent.parent.parent
         dev = torch.device(device if device is not None else ("cuda:0" if torch.cuda.is_available() else "cpu"))
         out_path = Path(output_path) if output_path else (base_dir / "working" / "embeddings" / "timo.pt")
 
         keys, labels, text_emb = None, None, None
+        resolved_model_id = model_id
 
         try:
             with Session(sync_engine) as session:
+                if resolved_model_id is None:
+                    resolved_model_id = self._resolve_active_classifier_id(session)
                 stmt_supp = (
                     select(ModelClass.class_index, SupportShot.embedding)
                     .join(ModelClass, SupportShot.class_id == ModelClass.id)
-                    .where(SupportShot.model_id == model_id)
+                    .where(SupportShot.model_id == resolved_model_id)
                     .order_by(ModelClass.class_index, SupportShot.id)
                 )
                 supp_rows = session.execute(stmt_supp).fetchall()
@@ -376,7 +390,7 @@ class FewShotSupportManager:
                             "keys": keys.cpu(),
                             "labels": labels.cpu(),
                             "meta": {
-                                "model_id": model_id,
+                                "model_id": resolved_model_id,
                                 "sample_count": int(keys.shape[0]),
                             }
                         }, supp_cache_path)
@@ -386,7 +400,7 @@ class FewShotSupportManager:
                 stmt_text = (
                     select(ModelClass.class_index, TextEmbedding.embedding)
                     .join(ModelClass, TextEmbedding.class_id == ModelClass.id)
-                    .where(TextEmbedding.model_id == model_id)
+                    .where(TextEmbedding.model_id == resolved_model_id)
                     .order_by(ModelClass.class_index)
                 )
                 text_rows = session.execute(stmt_text).fetchall()
@@ -429,11 +443,97 @@ class FewShotSupportManager:
         )
 
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        meta_info = self.get_support_shots_metadata(model_id=model_id)
+        meta_info = self.get_support_shots_metadata(model_id=resolved_model_id)
         meta_info["num_classes"] = int(w_timo.shape[1])
         torch.save({"weights": w_timo.cpu(), "bias": b_timo.cpu(), "meta": meta_info}, out_path)
         logger.info(f"TIMO Collapsed Classifier weights saved to {out_path} (weights shape: {list(w_timo.shape)}, bias shape: {list(b_timo.shape)})")
         return out_path
+
+    @staticmethod
+    def _load_catalog_metadata_map(
+        base_dir: Path,
+        verified_map: Dict[str, Any],
+        catalog_shots_by_code: Optional[Dict[str, List[Dict[str, Any]]]],
+    ) -> Dict[str, Dict[str, Any]]:
+        meta_by_code: Dict[str, Dict[str, Any]] = {}
+        cat_file = base_dir / "configs" / "vietnam_traffic_sign_catalog.json"
+        if cat_file.exists():
+            try:
+                with open(cat_file, "r", encoding="utf-8") as f:
+                    for item in json.load(f):
+                        sc = item.get("signCode")
+                        if not sc:
+                            continue
+                        cat_obj = item.get("category")
+                        cat_code = cat_obj.get("code") if isinstance(cat_obj, dict) else None
+                        meta_by_code[sc] = {
+                            "sign_code": sc,
+                            "name_en": item.get("nameEn"),
+                            "name_vi": item.get("nameVi"),
+                            "category": cat_code,
+                        }
+            except Exception as e:
+                logger.warning(f"Failed to read catalog file {cat_file}: {e}")
+
+        if catalog_shots_by_code:
+            for sc, shot_list in catalog_shots_by_code.items():
+                if not sc or not shot_list:
+                    continue
+                first = shot_list[0]
+                existing = meta_by_code.get(sc, {})
+                meta_by_code[sc] = {
+                    "sign_code": sc,
+                    "name_en": first.get("name_en") or existing.get("name_en"),
+                    "name_vi": first.get("name_vi") or existing.get("name_vi"),
+                    "category": existing.get("category"),
+                }
+
+        for item in verified_map.values():
+            sc = item.get("sign_code")
+            if not sc:
+                continue
+            existing = meta_by_code.get(sc, {})
+            meta_by_code[sc] = {
+                "sign_code": sc,
+                "name_en": item.get("name_en") or existing.get("name_en"),
+                "name_vi": item.get("name_vi") or existing.get("name_vi"),
+                "category": item.get("category") or existing.get("category"),
+            }
+
+        cache_file = base_dir / "working" / "data" / "catalog_metadata_cache.json"
+        try:
+            cache_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp_file = cache_file.with_suffix(".json.tmp")
+            with open(tmp_file, "w", encoding="utf-8") as f:
+                json.dump(meta_by_code, f, ensure_ascii=False, indent=2)
+            tmp_file.replace(cache_file)
+        except Exception as e:
+            logger.warning(f"Failed to persist catalog metadata cache: {e}")
+
+        return meta_by_code
+
+    @staticmethod
+    def _resolve_unique_class_name(
+        sign_code: str,
+        meta_by_code: Dict[str, Dict[str, Any]],
+        used_names: set,
+        class_index: int,
+    ) -> str:
+        meta = meta_by_code.get(sign_code, {})
+        raw_name = str(meta.get("name_en") or sign_code).strip()
+        candidate = raw_name[:100]
+        if candidate and candidate not in used_names:
+            used_names.add(candidate)
+            return candidate
+        suffix = f" ({sign_code})"
+        base = raw_name[: max(1, 100 - len(suffix))].strip()
+        alt = f"{base}{suffix}"[:100]
+        if alt not in used_names:
+            used_names.add(alt)
+            return alt
+        fallback = f"{sign_code}_{class_index}"[:100]
+        used_names.add(fallback)
+        return fallback
 
     def rebuild_classifier_from_verified_candidates(
         self,
@@ -446,7 +546,7 @@ class FewShotSupportManager:
         num_medoids: Optional[int] = None,
         min_sharpness: Optional[float] = None,
         sample_limit: Optional[int] = None,
-        base_model_id: int = 2,
+        base_model_id: Optional[int] = None,
     ) -> Dict[str, Any]:
         t0_prep = time.perf_counter()
         base_dir = Path(__file__).resolve().parent.parent.parent
@@ -461,6 +561,8 @@ class FewShotSupportManager:
             with open(cache_map_file, "r", encoding="utf-8") as f:
                 verified_map = json.load(f)
 
+        meta_by_code = self._load_catalog_metadata_map(base_dir, verified_map, catalog_shots_by_code)
+
         with Session(sync_engine) as session:
             resolved_tag = _resolve_unique_classifier_version_tag(session, version_tag)
             if resolved_tag != version_tag:
@@ -470,18 +572,21 @@ class FewShotSupportManager:
             active_ver = (
                 session.query(ModelVersion)
                 .filter(ModelVersion.model_type == "CLASSIFIER", ModelVersion.is_active == True)
+                .order_by(ModelVersion.id.desc())
                 .first()
             )
-            active_ref_id = active_ver.id if active_ver else base_model_id
+            active_ref_id = active_ver.id if active_ver else 2
+            ref_model_id = base_model_id if base_model_id is not None else active_ref_id
 
             class_stmt = (
                 select(ModelClass.id, ModelClass.class_index, ModelClass.sign_code, ModelClass.class_name)
-                .where(ModelClass.model_id == base_model_id)
+                .where(ModelClass.model_id == ref_model_id)
                 .order_by(ModelClass.class_index.asc())
             )
-            class_rows = session.execute(class_stmt).fetchall()
-            sign_code_to_class = {r[2]: (r[0], r[1]) for r in class_rows}
-            class_index_to_id = {r[1]: r[0] for r in class_rows}
+            class_rows = list(session.execute(class_stmt).fetchall())
+            sign_code_to_class = {r[2]: (r[0], r[1]) for r in class_rows if r[2]}
+            class_index_to_id: Dict[int, Optional[int]] = {r[1]: r[0] for r in class_rows}
+            used_class_names = {r[3] for r in class_rows if r[3]}
 
             cand_stmt = (
                 select(CandidateEmbedding.candidate_id, CandidateEmbedding.embedding, CandidateEmbedding.s3_key)
@@ -492,7 +597,7 @@ class FewShotSupportManager:
             supp_stmt = (
                 select(ModelClass.class_index, SupportShot.role, SupportShot.embedding, SupportShot.s3_key)
                 .join(ModelClass, SupportShot.class_id == ModelClass.id)
-                .where(SupportShot.model_id == base_model_id)
+                .where(SupportShot.model_id == ref_model_id)
                 .order_by(ModelClass.class_index, SupportShot.id)
             )
             supp_rows = session.execute(supp_stmt).fetchall()
@@ -500,30 +605,28 @@ class FewShotSupportManager:
             text_stmt = (
                 select(ModelClass.class_index, TextEmbedding.embedding)
                 .join(ModelClass, TextEmbedding.class_id == ModelClass.id)
-                .where(TextEmbedding.model_id == base_model_id)
+                .where(TextEmbedding.model_id == ref_model_id)
                 .order_by(ModelClass.class_index)
             )
             text_rows = session.execute(text_stmt).fetchall()
 
-        matched_candidates = []
+        verified_cand_pool = []
         for r in cand_rows:
             cid_str = str(r[0])
             if cid_str in verified_map:
                 sc = verified_map[cid_str].get("sign_code")
-                if sc in sign_code_to_class:
+                if sc:
                     if not r[2]:
                         raise ValueError(f"Missing s3_key for verified candidate {cid_str}")
-                    c_id, c_idx = sign_code_to_class[sc]
-                    matched_candidates.append({
+                    verified_cand_pool.append({
                         "candidate_id": cid_str,
-                        "class_id": c_id,
-                        "class_index": c_idx,
+                        "sign_code": sc,
                         "embedding": np.array(r[1], dtype=np.float32),
                         "s3_key": r[2],
                     })
 
         if sample_limit is not None and sample_limit > 0:
-            matched_candidates = matched_candidates[:sample_limit]
+            verified_cand_pool = verified_cand_pool[:sample_limit]
 
         baseline_anchors: Dict[int, List[Tuple[np.ndarray, str]]] = {r[1]: [] for r in class_rows}
         baseline_medoids: Dict[int, List[Tuple[np.ndarray, str]]] = {r[1]: [] for r in class_rows}
@@ -540,16 +643,16 @@ class FewShotSupportManager:
             else:
                 baseline_medoids[c_idx].append((arr, shot_s3_key))
 
-        for item in matched_candidates:
+        for item in verified_cand_pool:
             norm_key = item["s3_key"].lstrip("/")
             known_embs_by_s3_key[norm_key] = item["embedding"]
             known_embs_by_s3_key[f"{settings.MINIO_OUTPUT_BUCKET}/{norm_key}"] = item["embedding"]
 
+        catalog_resolved_by_code: Dict[str, Tuple[List[Tuple[np.ndarray, str]], List[Tuple[np.ndarray, str]]]] = {}
         if catalog_shots_by_code:
             existing_catalog_keys = minio_client.list_bucket_keys(settings.MINIO_CATALOG_BUCKET)
             failed_s3_keys = set()
-            for sc, (_, c_idx) in sign_code_to_class.items():
-                cat_shots = catalog_shots_by_code.get(sc)
+            for sc, cat_shots in catalog_shots_by_code.items():
                 if not cat_shots:
                     continue
                 cat_anchors: List[Tuple[np.ndarray, str]] = []
@@ -578,16 +681,77 @@ class FewShotSupportManager:
                         cat_anchors.append((emb_arr, sk))
                     else:
                         cat_medoids.append((emb_arr, sk))
-                if cat_anchors:
-                    baseline_anchors[c_idx] = cat_anchors
-                if cat_medoids:
-                    baseline_medoids[c_idx] = cat_medoids
+                if cat_anchors or cat_medoids:
+                    catalog_resolved_by_code[sc] = (cat_anchors, cat_medoids)
+
+        new_codes_set = {item["sign_code"] for item in verified_cand_pool if item["sign_code"] not in sign_code_to_class}
+        new_codes_set.update(sc for sc in catalog_resolved_by_code.keys() if sc not in sign_code_to_class)
+        new_class_indices = set()
+        next_class_idx = (max(class_index_to_id.keys()) + 1) if class_index_to_id else 0
+
+        for sc in sorted(new_codes_set):
+            new_cname = self._resolve_unique_class_name(sc, meta_by_code, used_class_names, next_class_idx)
+            class_rows.append((None, next_class_idx, sc, new_cname))
+            sign_code_to_class[sc] = (None, next_class_idx)
+            class_index_to_id[next_class_idx] = None
+            baseline_anchors[next_class_idx] = []
+            baseline_medoids[next_class_idx] = []
+            new_class_indices.add(next_class_idx)
+            next_class_idx += 1
+
+        if new_class_indices:
+            logger.info(f"Registering {len(new_class_indices)} new traffic sign class(es) into classifier rebuild: {sorted(new_codes_set)}")
+
+        for sc, (cat_anchors, cat_medoids) in catalog_resolved_by_code.items():
+            if sc not in sign_code_to_class:
+                continue
+            _, c_idx = sign_code_to_class[sc]
+            if cat_anchors:
+                baseline_anchors[c_idx] = cat_anchors
+            if cat_medoids:
+                baseline_medoids[c_idx] = cat_medoids
+
+        matched_candidates = []
+        for item in verified_cand_pool:
+            sc = item["sign_code"]
+            if sc in sign_code_to_class:
+                c_id, c_idx = sign_code_to_class[sc]
+                matched_candidates.append({
+                    "candidate_id": item["candidate_id"],
+                    "class_id": c_id,
+                    "class_index": c_idx,
+                    "embedding": item["embedding"],
+                    "s3_key": item["s3_key"],
+                })
 
         cand_by_class: Dict[int, List[Tuple[np.ndarray, str]]] = {r[1]: [] for r in class_rows}
         for item in matched_candidates:
             cand_by_class[item["class_index"]].append((item["embedding"], item["s3_key"]))
 
-        affected_classes_count = sum(1 for v in cand_by_class.values() if v)
+        text_emb_by_idx: Dict[int, Any] = {r[0]: r[1] for r in text_rows}
+        missing_text_rows = [(r[1], r[3]) for r in class_rows if r[1] not in text_emb_by_idx]
+        if missing_text_rows:
+            from src.core.model_manager import model_manager
+
+            prompt_template = self.config.classifier_prompt_template or settings.CLASSIFIER_PROMPT_TEMPLATE
+            missing_prompts = [
+                prompt_template.format(str(cname).replace("_", " ").strip())
+                for _, cname in missing_text_rows
+            ]
+            clf = model_manager.get_classifier()
+            if clf is None:
+                raise RuntimeError("Classifier model is not available to encode prompts for new classes.")
+            new_text_feats = clf._encode_prompts(missing_prompts).detach().cpu().numpy().astype(np.float32)
+            for i, (c_idx, _) in enumerate(missing_text_rows):
+                text_emb_by_idx[c_idx] = new_text_feats[i].tolist()
+            logger.info(f"Generated {len(missing_text_rows)} text embedding(s) using AI DB prompt template")
+
+        ordered_text_rows = [(c_idx, text_emb_by_idx[c_idx]) for c_idx in sorted(class_index_to_id.keys())]
+
+        affected_classes_count = sum(
+            1 for c_idx in class_index_to_id
+            if cand_by_class.get(c_idx) or c_idx in new_class_indices
+        )
         prep_ms = round((time.perf_counter() - t0_prep) * 1000.0, 2)
 
         t0_build = time.perf_counter()
@@ -606,7 +770,15 @@ class FewShotSupportManager:
                 final_support_labels.append(c_idx)
                 final_shots_metadata.append((c_idx, "ANCHOR", a_s3_key, a_emb.tolist()))
 
-            medoid_pool = baseline_medoids.get(c_idx, []) + cand_by_class.get(c_idx, [])
+            medoid_pool: List[Tuple[np.ndarray, str]] = []
+            seen_medoid_keys = set()
+            for m_emb, m_s3_key in baseline_medoids.get(c_idx, []) + cand_by_class.get(c_idx, []):
+                norm_m_key = (m_s3_key or "").lstrip("/")
+                if norm_m_key and norm_m_key in seen_medoid_keys:
+                    continue
+                if norm_m_key:
+                    seen_medoid_keys.add(norm_m_key)
+                medoid_pool.append((m_emb, m_s3_key))
             if not medoid_pool:
                 continue
 
@@ -646,7 +818,7 @@ class FewShotSupportManager:
 
         keys_tensor = torch.tensor(np.array(final_support_keys), device=dev, dtype=torch.float32)
         labels_tensor = torch.tensor(final_support_labels, device=dev, dtype=torch.long)
-        text_tensor = torch.tensor(np.array([r[1] for r in text_rows]), device=dev, dtype=torch.float32)
+        text_tensor = torch.tensor(np.array([np.asarray(r[1], dtype=np.float32) for r in ordered_text_rows]), device=dev, dtype=torch.float32)
 
         w_timo, b_timo = self.compute_timo_classifier(
             support_features=keys_tensor,
@@ -685,11 +857,11 @@ class FewShotSupportManager:
                 new_class_map[r[1]] = mc
             session.flush()
 
-            for r in text_rows:
+            for c_idx, emb_vec in ordered_text_rows:
                 session.add(TextEmbedding(
                     model_id=new_model_id,
-                    class_id=new_class_map[r[0]].id,
-                    embedding=r[1],
+                    class_id=new_class_map[c_idx].id,
+                    embedding=emb_vec,
                     created_at=now,
                 ))
             for c_idx, role, s3_key, emb_list in final_shots_metadata:
@@ -1022,6 +1194,8 @@ class FewShotSupportManager:
 
     def deploy_classifier_version(self, version_id: int) -> Dict[str, Any]:
         base_dir = Path(__file__).resolve().parent.parent.parent
+        w, b, version_tag = self.load_timo_weights_for_version(version_id)
+
         with Session(sync_engine) as session:
             target = session.query(ModelVersion).filter(
                 ModelVersion.id == version_id,
@@ -1030,19 +1204,6 @@ class FewShotSupportManager:
             if not target:
                 raise ValueError(f"Classifier version #{version_id} not found.")
 
-            version_tag = target.version_tag
-            candidate_paths = [
-                base_dir / "working" / "embeddings" / f"timo_{version_tag}.pt",
-                base_dir / "working" / "embeddings" / "timo.pt",
-            ]
-            artifact_file = next((p for p in candidate_paths if p.exists()), None)
-            if not artifact_file:
-                raise FileNotFoundError(f"TIMO weights for version #{version_id} ({version_tag}) not found.")
-
-            ckpt = torch.load(artifact_file, map_location="cpu")
-            w = ckpt["weights"].float()
-            b = ckpt["bias"].float()
-
             session.query(ModelVersion).filter(
                 ModelVersion.model_type == "CLASSIFIER",
                 ModelVersion.is_active == True,
@@ -1050,10 +1211,11 @@ class FewShotSupportManager:
             target.is_active = True
             session.commit()
 
+        class_manager.load_classes()
         from src.core.model_manager import model_manager
         cls_inst = model_manager.get_classifier()
         if cls_inst is not None:
-            cls_inst.hot_reload_timo(w, b)
+            cls_inst.hot_reload_timo(w, b, model_id=version_id)
 
         anchors_path = base_dir / "working" / "embeddings" / f"visual_anchors_{version_id}.pt"
         anchors_path.parent.mkdir(parents=True, exist_ok=True)

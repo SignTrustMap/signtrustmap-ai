@@ -204,11 +204,14 @@ def infer_video(
             classify_confidence = best["classify_confidence"]
             seed = f"{submission_id}:track:{track_id}"
             candidate_id = uuid.uuid5(STM_CANDIDATE_NAMESPACE, seed)
+            top1 = best.get("top1")
             sign_entry = {
                 "candidate_id": str(candidate_id),
                 "track_id": track_id,
                 "class_id": best["class_id"],
                 "class_name": best["class_name"],
+                "standard_code": top1.get("standard_code") if top1 else None,
+                "name_vi": top1.get("name_vi") if top1 else None,
                 "confidence": classify_confidence if classify_confidence is not None else candidate["confidence"],
                 "detect_confidence": candidate.get("detect_confidence", candidate["confidence"]),
                 "classify_confidence": classify_confidence,
