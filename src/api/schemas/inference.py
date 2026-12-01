@@ -89,3 +89,48 @@ class EarlyClassificationResponse(BaseModel):
     media_url: Optional[str] = None
     signs: List[SubmissionSignResult] = Field(default_factory=list)
 
+
+class InferenceTestCandidate(SignTopCandidate):
+    class_index: Optional[int] = None
+    is_new_in_version: bool = False
+
+
+class InferenceTestVersionInfo(BaseModel):
+    version_id: Optional[int] = None
+    version_tag: str
+    is_active: bool = True
+    total_classes: Optional[int] = None
+
+
+class InferenceTestDetection(BaseModel):
+    box_xyxy: tuple[float, float, float, float]
+    box_yolo: tuple[float, float, float, float]
+    source: Literal["detector", "full_image_fallback"]
+    detect_confidence: float = Field(..., ge=0, le=1)
+    detector_label: Optional[str] = None
+    top1: InferenceTestCandidate
+    top5: List[InferenceTestCandidate] = Field(default_factory=list)
+
+
+class InferenceTestResponse(BaseModel):
+    test_id: int
+    status: str
+    original_filename: Optional[str] = None
+    s3_key: str
+    image_url: str
+    image_width: int = Field(..., ge=1)
+    image_height: int = Field(..., ge=1)
+    detect_conf: float
+    fallback_full_image: bool = False
+    detector_version: InferenceTestVersionInfo
+    classifier_version: InferenceTestVersionInfo
+    inference_time_ms: float = Field(..., ge=0)
+    detections_count: int = 0
+    detections: List[InferenceTestDetection] = Field(default_factory=list)
+    created_at: str
+
+
+class InferenceTestHistoryResponse(BaseModel):
+    total: int
+    items: List[InferenceTestResponse] = Field(default_factory=list)
+

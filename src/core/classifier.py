@@ -564,10 +564,23 @@ class SignClassifier:
             return None
         return crop
 
-    def _format_prediction_item(self, idx: int, conf: float) -> Dict[str, Any]:
-        cls_id = self._class_ids[idx] if idx < len(self._class_ids) else idx
-        name = self._class_map.get(cls_id, f"class_{cls_id}")
-        meta = class_manager.get_sign_metadata(cls_id)
+    def _format_prediction_item(
+        self,
+        idx: int,
+        conf: float,
+        class_ids: Optional[List[int]] = None,
+        class_map: Optional[Dict[int, str]] = None,
+        class_metadata: Optional[Dict[int, Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        active_ids = class_ids if class_ids is not None else self._class_ids
+        active_map = class_map if class_map is not None else self._class_map
+        cls_id = active_ids[idx] if idx < len(active_ids) else idx
+        name = active_map.get(cls_id, f"class_{cls_id}")
+        meta = (
+            class_metadata.get(cls_id, {})
+            if class_metadata is not None
+            else class_manager.get_sign_metadata(cls_id)
+        )
         return {
             "class_id": cls_id,
             "class_name": name,
@@ -653,6 +666,10 @@ class SignClassifier:
         batch_size: int = 4,
         top_k: int = 5,
         return_features: bool = False,
+        timo_weights: Optional[torch.Tensor] = None,
+        timo_bias: Optional[torch.Tensor] = None,
+        class_map: Optional[Dict[int, str]] = None,
+        class_metadata: Optional[Dict[int, Dict[str, Any]]] = None,
     ) -> List[Dict[str, Any]]:
         if not crops:
             return []
@@ -687,6 +704,15 @@ class SignClassifier:
         if not valid_indices:
             return results
 
+        active_map = class_map if class_map is not None else self._class_map
+        active_ids = sorted(active_map.keys()) if class_map is not None else self._class_ids
+        w = (timo_weights if timo_weights is not None else self.timo_weights).cpu()
+        b = (timo_bias if timo_bias is not None else self.timo_bias).cpu()
+        if w.shape[1] != len(active_ids):
+            raise ValueError(
+                f"Classifier weight class count ({w.shape[1]}) does not match class_map length ({len(active_ids)})."
+            )
+
         logger.debug(f"Classifying {len(valid_indices)} crop(s) (batch_size={batch_size})...")
 
         for start_idx in range(0, len(valid_indices), batch_size):
@@ -703,8 +729,6 @@ class SignClassifier:
             with torch.inference_mode():
                 image_features = self.model.encode_image(batch_tensor)
                 image_features = image_features / torch.clamp(image_features.norm(dim=-1, keepdim=True), min=1e-8)
-                w = self.timo_weights.cpu()
-                b = self.timo_bias.cpu()
                 logits = image_features.cpu() @ w + b
                 scaled_logits = logits / max(1e-4, self.temperature)
                 probabilities = scaled_logits.softmax(dim=-1)
@@ -714,7 +738,13 @@ class SignClassifier:
 
             for i, global_idx in enumerate(chunk_indices):
                 crop_all = [
-                    self._format_prediction_item(int(all_indices[i][rank].item()), float(all_values[i][rank].item()))
+                    self._format_prediction_item(
+                        int(all_indices[i][rank].item()),
+                        float(all_values[i][rank].item()),
+                        class_ids=active_ids,
+                        class_map=active_map,
+                        class_metadata=class_metadata,
+                    )
                     for rank in range(num_classes)
                 ]
                 crop_top5 = crop_all[:k]

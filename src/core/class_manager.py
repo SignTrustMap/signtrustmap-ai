@@ -22,6 +22,7 @@ class ClassManager:
         self._categories_file = self._base_dir / "configs" / "categories.json"
         self._catalog_file = self._base_dir / "configs" / "vietnam_traffic_sign_catalog.json"
         self._catalog_meta_cache_file = self._base_dir / "working" / "data" / "catalog_metadata_cache.json"
+        self._catalog_shots_cache_file = self._base_dir / "working" / "data" / "catalog_support_shots_cache.json"
         self._verified_cache_file = self._base_dir / "working" / "data" / "verified_signs_cache.json"
         self._classes: Dict[int, str] = {}
         self._sign_codes: Dict[int, str] = {}
@@ -48,6 +49,26 @@ class ClassManager:
                         }
             except Exception as e:
                 logger.warning(f"Failed to read catalog metadata file: {e}")
+
+        shots_cache_file = getattr(self, "_catalog_shots_cache_file", None)
+        if shots_cache_file is not None and shots_cache_file.exists():
+            try:
+                with open(shots_cache_file, "r", encoding="utf-8") as f:
+                    shots_data = json.load(f)
+                if isinstance(shots_data, dict):
+                    for sc, shot_list in shots_data.items():
+                        if not sc or not isinstance(shot_list, list) or not shot_list:
+                            continue
+                        first_shot = shot_list[0] if isinstance(shot_list[0], dict) else {}
+                        existing = by_code.get(sc, {})
+                        by_code[sc] = {
+                            "category": existing.get("category"),
+                            "name_vi": first_shot.get("name_vi") or existing.get("name_vi"),
+                            "name_en": first_shot.get("name_en") or existing.get("name_en"),
+                            "standard_code": sc,
+                        }
+            except Exception as e:
+                logger.warning(f"Failed to read metadata cache {self._catalog_shots_cache_file}: {e}")
 
         for cache_file in (self._verified_cache_file, self._catalog_meta_cache_file):
             if not cache_file.exists():
@@ -206,6 +227,9 @@ class ClassManager:
 
     def get_classes_map(self) -> Dict[int, str]:
         return dict(self._classes)
+
+    def get_metadata_by_sign_codes(self) -> Dict[str, Dict[str, Any]]:
+        return self._load_sign_code_metadata()
 
     def get_sign_metadata(self, class_identifier: Union[int, str]) -> Dict[str, Any]:
         if isinstance(class_identifier, int):

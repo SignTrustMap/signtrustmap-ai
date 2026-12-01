@@ -34,6 +34,31 @@ def _verified_cache_path() -> Path:
     return base_dir / "working" / "data" / "verified_signs_cache.json"
 
 
+def _catalog_shots_cache_path() -> Path:
+    base_dir = Path(__file__).resolve().parent.parent.parent
+    return base_dir / "working" / "data" / "catalog_support_shots_cache.json"
+
+
+def _atomic_write_json(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(".json.tmp")
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    tmp_path.replace(path)
+
+
+def load_catalog_support_shots_cache() -> Dict[str, List[Dict[str, Any]]]:
+    cache_path = _catalog_shots_cache_path()
+    if cache_path.exists():
+        try:
+            with open(cache_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except Exception as e:
+            logger.warning(f"Failed to read catalog support shots cache: {e}")
+    return {}
+
+
 def compute_embedding_from_s3_key(s3_key: str) -> Optional[np.ndarray]:
     """Downloads a raster image from MinIO/HTTP and computes its normalized MobileCLIP embedding."""
     clean_key = (s3_key or "").strip().lstrip("/")
@@ -116,12 +141,7 @@ def sync_verified_candidates_from_backend(timeout: int = 15) -> Dict[str, Any]:
                 "verified_at": verified_at_str,
             })
 
-    cache_path = _verified_cache_path()
-    cache_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = cache_path.with_suffix(".json.tmp")
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(new_cache, f, ensure_ascii=False, indent=2)
-    tmp_path.replace(cache_path)
+    _atomic_write_json(_verified_cache_path(), new_cache)
 
     updated_db_rows = 0
     inserted_db_rows = 0
@@ -170,7 +190,10 @@ def sync_verified_candidates_from_backend(timeout: int = 15) -> Dict[str, Any]:
     }
 
 
-def fetch_catalog_support_shots_from_backend(timeout: int = 15) -> Optional[Dict[str, List[Dict[str, Any]]]]:
+def fetch_catalog_support_shots_from_backend(
+    timeout: int = 15,
+    persist_cache: bool = True,
+) -> Optional[Dict[str, List[Dict[str, Any]]]]:
     """Fetches all active REAL_PHOTO catalog support shots grouped by sign_code."""
     base_url = (settings.BACKEND_API_URL or "").strip().rstrip("/")
     if not base_url:
@@ -193,11 +216,13 @@ def fetch_catalog_support_shots_from_backend(timeout: int = 15) -> Optional[Dict
     grouped: Dict[str, List[Dict[str, Any]]] = {}
     for item in items:
         sign_code = item.get("signCode")
-        s3_key = _normalize_s3_key(item.get("imageUrl"))
+        raw_image_url = item.get("imageUrl")
+        s3_key = _normalize_s3_key(raw_image_url)
         if not sign_code or not s3_key:
             continue
         grouped.setdefault(sign_code, []).append({
             "s3_key": s3_key,
+            "image_url": raw_image_url if isinstance(raw_image_url, str) and raw_image_url.startswith(("http://", "https://")) else None,
             "role": item.get("role") or "MEDOID",
             "is_pinned": bool(item.get("isPinned", False)),
             "is_primary": bool(item.get("isPrimary", False)),
@@ -206,6 +231,9 @@ def fetch_catalog_support_shots_from_backend(timeout: int = 15) -> Optional[Dict
             "name_vi": item.get("nameVi"),
             "slug": item.get("slug"),
         })
+
+    if persist_cache:
+        _atomic_write_json(_catalog_shots_cache_path(), grouped)
 
     logger.info(f"Fetched catalog support shots for {len(grouped)} sign classes from backend")
     return grouped

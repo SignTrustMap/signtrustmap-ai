@@ -150,6 +150,7 @@ class CandidateEmbedding(Base):
     )
 
 
+
 class ActiveLearningRecord(Base):
     __tablename__ = "active_learning_records"
 
@@ -219,6 +220,7 @@ class SupportShot(Base):
     )
 
 
+
 class TextEmbedding(Base):
     __tablename__ = "text_embeddings"
 
@@ -231,6 +233,7 @@ class TextEmbedding(Base):
         nullable=False,
         default=lambda: datetime.now(timezone.utc),
     )
+
 
 
 class EvaluationEmbedding(Base):
@@ -247,5 +250,45 @@ class EvaluationEmbedding(Base):
         nullable=False,
         default=lambda: datetime.now(timezone.utc),
     )
+
+
+class InferenceTestRun(Base):
+    __tablename__ = "inference_test_runs"
+
+    id = Column(BigInteger, primary_key=True, autoincrement=True)
+    classifier_version_id = Column(
+        Integer,
+        ForeignKey("model_versions.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    classifier_version_tag = Column(String(50), nullable=False)
+    detector_version_id = Column(
+        Integer,
+        ForeignKey("model_versions.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    detector_version_tag = Column(String(50), nullable=False)
+    original_filename = Column(String(255), nullable=True)
+    s3_key = Column(String(500), nullable=False)
+    image_url = Column(String(1000), nullable=False)
+    image_width = Column(Integer, nullable=False)
+    image_height = Column(Integer, nullable=False)
+    detect_conf = Column(Float, nullable=False)
+    fallback_full_image = Column(Boolean, nullable=False, default=False)
+    status = Column(String(30), nullable=False)
+    inference_time_ms = Column(Float, nullable=False)
+    detections_count = Column(Integer, nullable=False, default=0)
+    detections = Column(JSONB, nullable=False, default=list)
+    created_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+    )
+
+    __table_args__ = (
+        Index("idx_inference_test_runs_created_at", "created_at"),
+        Index("idx_inference_test_runs_cls_ver_created_at", "classifier_version_id", "created_at"),
+    )
+
 
 

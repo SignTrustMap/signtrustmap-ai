@@ -146,5 +146,18 @@ class MinIOClient:
             logger.warning(f"Failed to list keys in '{bucket_name}/{prefix}': {e}")
             return None
 
+    def delete_object(self, s3_key: str) -> bool:
+        if not self.is_configured():
+            return False
+        try:
+            bucket_name, object_name = self.resolve_s3_location(s3_key)
+            s3 = self._get_client()
+            s3.delete_object(Bucket=bucket_name, Key=object_name)
+            logger.info(f"Deleted object from MinIO: '{bucket_name}/{object_name}'")
+            return True
+        except Exception as e:
+            logger.warning(f"Failed to delete '{s3_key}' from MinIO: {e}")
+            return False
+
 
 minio_client = MinIOClient()

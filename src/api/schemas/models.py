@@ -78,6 +78,16 @@ class ModelVersionItem(BaseModel):
     phases: List[RebuildPhaseItem] = Field(default_factory=list, description="Recorded rebuild pipeline phases")
 
 
+class AddedClassDiffItem(BaseModel):
+    sign_code: str = Field(..., description="Sign code of newly added class not present in the reference model", examples=["I.407b"])
+    name_vi: str = Field(..., description="Vietnamese name of the newly added class", examples=["Đường một chiều"])
+    name_en: str = Field(..., description="English name of the newly added class", examples=["One way street"])
+    current_verified_count: int = Field(..., description="Number of verified samples available for this new class", examples=[5])
+    support_shot_count: int = Field(0, description="Number of active catalog REAL_PHOTO support shots available", examples=[1])
+    source: str = Field("verified_candidate", description="Discovery source: verified_candidate, support_shot, or both", examples=["both"])
+    preview_image_url: Optional[str] = Field(None, description="Representative/sample public image URL for preview", examples=["https://s3.signmap.site/stm-sign-crops/candidates/example.jpg"])
+
+
 class ClassifierPoolStatus(BaseModel):
     active_version_id: Optional[int] = Field(None, description="ID of currently active classifier version in database", examples=[2])
     active_version_tag: Optional[str] = Field(None, description="Tag of currently active classifier version", examples=["mobileclip_s2"])
@@ -86,6 +96,8 @@ class ClassifierPoolStatus(BaseModel):
     affected_classes_count: int = Field(0, description="Number of distinct classes represented in the verified pool", examples=[42])
     min_samples_threshold: int = Field(50, description="Minimum recommended verified samples before triggering classifier rebuild", examples=[50])
     is_eligible_for_rebuild: bool = Field(False, description="True if verified pool size meets or exceeds the minimum threshold", examples=[True])
+    new_classes_count: int = Field(0, description="Number of newly discovered classes ready for rebuild", examples=[1])
+    new_classes: List[AddedClassDiffItem] = Field(default_factory=list, description="Newly discovered classes not present in active classifier")
     current_hyperparams: dict = Field(default_factory=dict, description="Current hyperparameters for TIMO training (alpha, beta, shots_per_class, etc.)")
 
 
@@ -121,13 +133,6 @@ class ClassDistributionResponse(BaseModel):
     total_catalog_classes: int = Field(..., description="Total official traffic sign classes in catalog", examples=[429])
     classes_with_verified_signs: int = Field(..., description="Number of catalog classes that currently have at least one verified sample", examples=[42])
     distribution: List[ClassDistributionItem] = Field(..., description="Complete list of all catalog classes with their verified sample counts")
-
-
-class AddedClassDiffItem(BaseModel):
-    sign_code: str = Field(..., description="Sign code of newly added class not present in the reference model", examples=["I.407b"])
-    name_vi: str = Field(..., description="Vietnamese name of the newly added class", examples=["Đường một chiều"])
-    name_en: str = Field(..., description="English name of the newly added class", examples=["One way street"])
-    current_verified_count: int = Field(..., description="Number of verified samples available for this new class", examples=[5])
 
 
 class RemovedClassDiffItem(BaseModel):
