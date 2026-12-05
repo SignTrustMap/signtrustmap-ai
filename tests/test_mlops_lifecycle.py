@@ -159,28 +159,3 @@ def test_detector_mlops_endpoints():
     switch_resp = requests.post(f"{BASE_URL}/detector/switch/{det_id}", timeout=15)
     assert switch_resp.status_code == 200, switch_resp.text
     assert switch_resp.json()["switched_to_version_id"] == det_id
-
-
-def test_feedback_consensus_handling():
-    from src.core.active_learning.feedback_processor import feedback_processor
-
-    res_unchanged = feedback_processor.process_consensus_feedback(
-        candidate_id="538643d8-4304-5f33-b358-578b0153d24b",
-        outcome="TP_BBOX_UNCHANGED",
-        final_sign_code="P.102",
-    )
-    assert res_unchanged["action"] == "candidate_retained_in_pool"
-
-    res_edited = feedback_processor.process_consensus_feedback(
-        candidate_id="538643d8-4304-5f33-b358-578b0153d24b",
-        outcome="TP_BBOX_EDITED",
-        final_sign_code="P.102",
-        final_box_xyxy=[15.0, 25.0, 110.0, 160.0],
-    )
-    assert res_edited["action"] == "bbox_updated"
-
-    res_fp = feedback_processor.process_consensus_feedback(
-        candidate_id="538643d8-4304-5f33-b358-578b0153d24b",
-        outcome="FALSE_POSITIVE",
-    )
-    assert res_fp["action"] == "candidate_discarded"

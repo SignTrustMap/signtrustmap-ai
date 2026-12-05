@@ -6,7 +6,7 @@ from loguru import logger
 from sqlalchemy import select
 
 from src.infrastructure.db import get_sync_db
-from src.infrastructure.models import CandidateEmbedding, ActiveLearningRecord
+from src.infrastructure.models import ActiveLearningRecord, CandidateEmbedding, ModelClass, ModelVersion
 from src.core.active_learning.detection_scorer import DetectionActiveLearningEngine
 from src.core.active_learning.strategies.least_confidence import LeastConfidenceScorer
 
@@ -77,11 +77,17 @@ def test_ai_al_07_persistence_candidate_embedding_and_record():
     dummy_embedding = np.zeros(512, dtype=np.float32)
     dummy_embedding[0] = 1.0
 
+    with get_sync_db() as session:
+        mv = session.execute(select(ModelVersion).where(ModelVersion.model_type == "CLASSIFIER").order_by(ModelVersion.id.asc())).scalars().first()
+        mc = session.execute(select(ModelClass).where(ModelClass.model_id == mv.id)).scalars().first() if mv else None
+        ref_model_id = mv.id if mv else None
+        ref_class_id = mc.id if mc else None
+
     record = {
         "candidate_id": test_candidate_id,
         "s3_key": test_s3_key,
-        "model_id": 2,
-        "class_id": 1,
+        "model_id": ref_model_id,
+        "class_id": ref_class_id,
         "box_xyxy": [15.0, 25.0, 55.0, 65.0],
         "detect_confidence": 0.92,
         "classify_confidence": 0.85,
@@ -101,7 +107,7 @@ def test_ai_al_07_persistence_candidate_embedding_and_record():
             ce_row = session.execute(ce_stmt).scalar_one_or_none()
             assert ce_row is not None
             assert ce_row.s3_key == test_s3_key
-            assert ce_row.model_id == 2
+            assert ce_row.model_id == ref_model_id
             assert len(ce_row.embedding) == 512
             assert abs(float(ce_row.embedding[0]) - 1.0) < 1e-4
 

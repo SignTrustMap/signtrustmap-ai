@@ -7,7 +7,6 @@ from src.core.config import settings
 from src.core.model_manager import model_manager
 from src.core.few_shot_manager import few_shot_manager
 from src.core.active_learning.detection_scorer import al_engine
-from src.core.active_learning.feedback_processor import feedback_processor
 from src.core.active_learning.benchmark_runner import al_benchmark_runner
 from src.api.schemas.active_learning import (
     ALBenchmarkResponse,
@@ -16,8 +15,6 @@ from src.api.schemas.active_learning import (
     SingleDetectionScoreRequest,
     SingleDetectionScoreResponse,
     StrategyInfoResponse,
-    ALFeedbackRequest,
-    ALFeedbackResponse,
 )
 
 router = APIRouter(tags=["Active Learning"])
@@ -52,28 +49,6 @@ async def score_single_detection(request: SingleDetectionScoreRequest):
 async def get_supported_strategies():
     logger.debug("Retrieving supported Active Learning strategies and aggregation methods.")
     return al_engine.get_supported_strategies()
-
-
-@router.post("/feedback", response_model=ALFeedbackResponse)
-async def ingest_active_learning_feedback(request: ALFeedbackRequest):
-    logger.info(f"Received AL feedback batch with {len(request.items)} item(s)")
-    if not request.items:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Feedback items list must not be empty.",
-        )
-    try:
-        items_raw = [item.model_dump() for item in request.items]
-        return feedback_processor.process_feedback_batch(
-            items=items_raw,
-            auto_trigger=request.auto_trigger,
-        )
-    except Exception as e:
-        logger.error(f"Failed to process Active Learning feedback: {e}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Feedback processing failed: {str(e)}",
-        )
 
 
 @router.post("/classifier/rebuild")

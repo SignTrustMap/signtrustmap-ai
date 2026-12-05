@@ -7,19 +7,10 @@ from typing import Any, Dict, Generator
 import pytest
 import torch
 from loguru import logger
-from src.core.active_learning.store import al_store
 from src.core.classifier import SignClassifier
 from src.core.config import settings
 from src.core.detector import SignDetector
 from src.infrastructure.minio_client import minio_client
-
-
-@pytest.fixture(autouse=True)
-def isolate_al_store(tmp_path: Path) -> Generator[Path, None, None]:
-    temp_store = tmp_path / "test_active_learning_dataset.json"
-    al_store.set_store_path(temp_store)
-    yield temp_store
-    al_store.set_store_path(None)
 
 
 @pytest.fixture(autouse=True)
