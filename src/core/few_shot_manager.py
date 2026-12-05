@@ -9,7 +9,7 @@ import cv2
 from loguru import logger
 import numpy as np
 from scipy.spatial.distance import cdist
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import Session
 import torch
 
@@ -25,6 +25,7 @@ from src.core.evaluator import evaluator
 from src.infrastructure.db import sync_engine
 from src.infrastructure.minio_client import minio_client
 from src.infrastructure.models import (
+    ActiveLearningRecord,
     CandidateEmbedding,
     ModelArtifact,
     ModelClass,
@@ -1442,6 +1443,158 @@ class FewShotSupportManager:
             "switched_to_version_id": version_id,
             "version_tag": res["version_tag"],
             "is_active": True,
+        }
+
+    def _infer_fallback_class_id(
+        self,
+        session: Session,
+        fallback_id: int,
+        candidate_id: Any,
+        fb_code_to_id: Dict[str, int],
+        cached_classifier: Dict[str, Any],
+    ) -> Optional[int]:
+        try:
+            cand = session.query(CandidateEmbedding).filter(CandidateEmbedding.candidate_id == candidate_id).first()
+            if not cand or not cand.s3_key:
+                return None
+            if "clf" not in cached_classifier:
+                from src.core.model_manager import model_manager
+
+                clf = model_manager.get_classifier()
+                if clf is None:
+                    cached_classifier["clf"] = None
+                    return None
+                w, b, class_rows = self.load_timo_weights_for_version(fallback_id)
+                clf.timo_weights = w
+                clf.timo_bias = b
+                clf.classes = [r[2] or r[3] for r in class_rows]
+                cached_classifier["clf"] = clf
+            clf = cached_classifier.get("clf")
+            if clf is None:
+                return None
+            raw_bytes = minio_client.download_file_bytes(cand.s3_key)
+            if not raw_bytes:
+                return None
+            img_arr = np.frombuffer(raw_bytes, dtype=np.uint8)
+            crop = cv2.imdecode(img_arr, cv2.IMREAD_COLOR)
+            if crop is None:
+                return None
+            pred = clf.classify_crop(crop)
+            top1 = pred.get("top1") or {}
+            pred_code = top1.get("standard_code")
+            return fb_code_to_id.get(pred_code) if pred_code else None
+        except Exception as e:
+            logger.warning(f"Fallback inference failed while relinking candidate {candidate_id}: {e}")
+            return None
+
+    def delete_model_version(self, version_id: int, model_type: str = "CLASSIFIER") -> Dict[str, Any]:
+        model_type_norm = model_type.upper()
+        deleted_artifacts: List[str] = []
+
+        with Session(sync_engine) as session:
+            target = session.query(ModelVersion).filter(
+                ModelVersion.id == version_id,
+                ModelVersion.model_type == model_type_norm,
+            ).first()
+            if not target:
+                raise ValueError(f"{model_type_norm.title()} version #{version_id} not found.")
+            if target.is_active:
+                raise RuntimeError(
+                    f"Cannot delete active {model_type_norm.lower()} version #{version_id} ({target.version_tag})."
+                )
+
+            total_versions = session.query(ModelVersion).filter(
+                ModelVersion.model_type == model_type_norm,
+            ).count()
+            if total_versions <= 1:
+                raise RuntimeError(f"Cannot delete the last remaining {model_type_norm.lower()} version.")
+
+            fallback = None
+            if model_type_norm == "CLASSIFIER":
+                fallback = session.query(ModelVersion).filter(
+                    ModelVersion.model_type == model_type_norm,
+                    ModelVersion.id != version_id,
+                    ModelVersion.version_tag == "classifier-v2.1",
+                ).first()
+            if not fallback:
+                fallback = session.query(ModelVersion).filter(
+                    ModelVersion.model_type == model_type_norm,
+                    ModelVersion.id != version_id,
+                    ModelVersion.is_active == True,
+                ).first()
+            if not fallback:
+                fallback = session.query(ModelVersion).filter(
+                    ModelVersion.model_type == model_type_norm,
+                    ModelVersion.id != version_id,
+                ).order_by(ModelVersion.id.desc()).first()
+
+            relinked_records = 0
+            if model_type_norm == "CLASSIFIER" and fallback:
+                old_classes = session.execute(
+                    select(ModelClass.id, ModelClass.sign_code).where(ModelClass.model_id == version_id)
+                ).fetchall()
+                old_class_ids = [r[0] for r in old_classes]
+                old_id_to_code = {r[0]: r[1] for r in old_classes if r[1]}
+
+                fb_classes = session.execute(
+                    select(ModelClass.id, ModelClass.sign_code).where(ModelClass.model_id == fallback.id)
+                ).fetchall()
+                fb_code_to_id = {r[1]: r[0] for r in fb_classes if r[1]}
+
+                al_filters = [ActiveLearningRecord.model_id == version_id]
+                if old_class_ids:
+                    al_filters.append(ActiveLearningRecord.class_id.in_(old_class_ids))
+                al_records = session.query(ActiveLearningRecord).filter(or_(*al_filters)).all()
+
+                cached_classifier: Dict[str, Any] = {}
+                for rec in al_records:
+                    old_code = old_id_to_code.get(rec.class_id) if rec.class_id is not None else None
+                    new_cls_id = fb_code_to_id.get(old_code) if old_code else None
+                    if new_cls_id is None and rec.candidate_id is not None:
+                        new_cls_id = self._infer_fallback_class_id(
+                            session=session,
+                            fallback_id=fallback.id,
+                            candidate_id=rec.candidate_id,
+                            fb_code_to_id=fb_code_to_id,
+                            cached_classifier=cached_classifier,
+                        )
+                    rec.class_id = new_cls_id
+                    rec.model_id = fallback.id
+                    relinked_records += 1
+
+            cand_updated = session.query(CandidateEmbedding).filter(
+                CandidateEmbedding.model_id == version_id,
+            ).update({"model_id": fallback.id if fallback else None})
+            relinked_records += int(cand_updated or 0)
+
+            artifact_rows = session.execute(
+                select(ModelArtifact.artifact_url).where(ModelArtifact.model_id == version_id)
+            ).fetchall()
+            candidate_paths = [r[0] for r in artifact_rows if r[0]]
+
+            version_tag = target.version_tag
+            session.delete(target)
+            session.commit()
+
+            for ap in candidate_paths:
+                remaining = session.query(ModelArtifact).filter(ModelArtifact.artifact_url == ap).count()
+                if remaining == 0:
+                    path_obj = Path(ap)
+                    if path_obj.is_file():
+                        path_obj.unlink()
+                        deleted_artifacts.append(ap)
+
+        logger.info(
+            f"Deleted {model_type_norm.lower()} version #{version_id} ({version_tag}), "
+            f"relinked={relinked_records}, deleted_artifacts={len(deleted_artifacts)}"
+        )
+        return {
+            "status": "SUCCESS",
+            "message": f"{model_type_norm.title()} version #{version_id} ({version_tag}) deleted.",
+            "deleted_version_id": version_id,
+            "deleted_version_tag": version_tag,
+            "relinked_records": relinked_records,
+            "deleted_artifacts": deleted_artifacts,
         }
 
 

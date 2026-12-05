@@ -346,3 +346,12 @@ class ModelSwitchResponse(BaseModel):
     switched_to_version_id: int = Field(..., description="ID of the target model version activated", examples=[2])
     version_tag: str = Field(..., description="Version tag of the activated model", examples=["mobileclip_s2"])
     is_active: bool = Field(..., description="Active status flag (True)", examples=[True])
+
+
+class ModelDeleteResponse(BaseModel):
+    status: str = Field("SUCCESS", description="Operation status", examples=["SUCCESS"])
+    message: str = Field(..., description="Deletion summary message", examples=["Classifier version #17 (classifier-v2.11) deleted."])
+    deleted_version_id: int = Field(..., description="ID of the deleted model version", examples=[17])
+    deleted_version_tag: str = Field(..., description="Version tag of the deleted model", examples=["classifier-v2.11"])
+    relinked_records: int = Field(0, description="Number of linked records relinked to fallback version", examples=[0])
+    deleted_artifacts: List[str] = Field(default_factory=list, description="Local artifact file paths removed from disk")

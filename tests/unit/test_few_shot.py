@@ -466,3 +466,110 @@ def test_ai_fs_10_rebuild_deduplicates_cross_class_and_preserves_stable_medoids(
     assert shots_by_code["P.123b"] == [f"support_shots/P.123b/sample_{i:02d}.jpg" for i in range(1, 13)]
 
 
+def test_ai_fs_11_delete_model_version_guards_and_relinks_to_v21(tmp_path: Path, monkeypatch):
+    import src.core.few_shot_manager as fsm_module
+    from src.infrastructure.models import ActiveLearningRecord, CandidateEmbedding, ModelArtifact, ModelVersion
+
+    manager = FewShotSupportManager(config=MagicMock())
+    artifact_file = tmp_path / "timo_classifier-v2.11.pt"
+    artifact_file.write_bytes(b"dummy")
+
+    target_active = SimpleNamespace(id=5, model_type="CLASSIFIER", version_tag="classifier-v2.1", is_active=True)
+    target_inactive = SimpleNamespace(id=17, model_type="CLASSIFIER", version_tag="classifier-v2.11", is_active=False)
+    al_rec_same = SimpleNamespace(id=1, model_id=17, class_id=101, candidate_id="c-1")
+    al_rec_new_cls = SimpleNamespace(id=2, model_id=17, class_id=102, candidate_id="c-2")
+    deleted_objs = []
+
+    class FakeQuery:
+        def __init__(self, model):
+            self.model = model
+            self._filters = []
+
+        def filter(self, *args):
+            self._filters.append(args)
+            return self
+
+        def order_by(self, *args):
+            return self
+
+        def count(self):
+            if self.model is ModelArtifact:
+                return 0
+            return 2
+
+        def first(self):
+            if self.model is ModelVersion:
+                vals = [getattr(getattr(expr, "right", None), "value", None) for group in self._filters for expr in group]
+                cols = [getattr(getattr(expr, "left", None), "key", None) for group in self._filters for expr in group]
+                if "is_active" in cols or "version_tag" in cols:
+                    return target_active
+                if 5 in vals:
+                    return target_active
+                return target_inactive
+            return None
+
+        def all(self):
+            if self.model is ActiveLearningRecord:
+                return [al_rec_same, al_rec_new_cls]
+            return []
+
+        def update(self, values):
+            if self.model is CandidateEmbedding:
+                return 1
+            return 0
+
+    class FakeSession:
+        def __init__(self, engine):
+            self._class_call = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def query(self, model):
+            return FakeQuery(model)
+
+        def execute(self, stmt):
+            sql = str(stmt)
+            res = MagicMock()
+            if "FROM model_classes" in sql:
+                self._class_call += 1
+                if self._class_call == 1:
+                    res.fetchall.return_value = [(101, "P.102"), (102, "R.302b")]
+                else:
+                    res.fetchall.return_value = [(11, "P.102"), (12, "R.301b")]
+            elif "FROM model_artifacts" in sql:
+                res.fetchall.return_value = [(str(artifact_file),)]
+            else:
+                res.fetchall.return_value = []
+            return res
+
+        def delete(self, obj):
+            deleted_objs.append(obj)
+
+        def commit(self):
+            return None
+
+    monkeypatch.setattr(fsm_module, "Session", FakeSession)
+    monkeypatch.setattr(manager, "_infer_fallback_class_id", lambda **kwargs: 12)
+
+    try:
+        manager.delete_model_version(5, model_type="CLASSIFIER")
+        assert False, "Expected RuntimeError for active version"
+    except RuntimeError:
+        pass
+
+    res = manager.delete_model_version(17, model_type="CLASSIFIER")
+    assert res["status"] == "SUCCESS"
+    assert res["deleted_version_id"] == 17
+    assert res["relinked_records"] == 3
+    assert str(artifact_file) in res["deleted_artifacts"]
+    assert not artifact_file.exists()
+    assert al_rec_same.model_id == 5 and al_rec_same.class_id == 11
+    assert al_rec_new_cls.model_id == 5 and al_rec_new_cls.class_id == 12
+    assert deleted_objs == [target_inactive]
+
+
+

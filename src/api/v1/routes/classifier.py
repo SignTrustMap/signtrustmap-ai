@@ -10,6 +10,7 @@ from src.api.schemas.models import (
     ClassifierRebuildRequest,
     ClassifierRebuildResponse,
     ClassifierSupportDiffResponse,
+    ModelDeleteResponse,
     ModelDeployResponse,
     ModelEvaluationResponse,
     ModelMetricItem,
@@ -302,3 +303,18 @@ async def switch_classifier_version_endpoint(version_id: int):
     except Exception as e:
         logger.error(f"Switch failed: {e}")
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Switch failed: {str(e)}")
+
+
+@router.delete("/versions/{version_id}", response_model=ModelDeleteResponse)
+async def delete_classifier_version_endpoint(version_id: int):
+    logger.info(f"Deleting classifier version #{version_id}")
+    try:
+        res = few_shot_manager.delete_model_version(version_id, model_type="CLASSIFIER")
+        return ModelDeleteResponse(**res)
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
+    except RuntimeError as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+    except Exception as e:
+        logger.error(f"Delete classifier version #{version_id} failed: {e}")
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Delete failed: {str(e)}")
