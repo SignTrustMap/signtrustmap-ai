@@ -109,7 +109,7 @@ def test_ai_fs_07_evaluator_compare_mismatched_class_counts(monkeypatch: pytest.
     monkeypatch.setattr(
         ev,
         "load_evaluation_dataset_with_meta",
-        lambda split="TEST": ([1, 2], ["a.jpg", "b.jpg"], features, targets),
+        lambda split="TEST", **kwargs: ([1, 2], ["a.jpg", "b.jpg"], features, targets),
     )
 
     w_old = torch.eye(4, 2)
@@ -570,6 +570,104 @@ def test_ai_fs_11_delete_model_version_guards_and_relinks_to_v21(tmp_path: Path,
     assert al_rec_same.model_id == 5 and al_rec_same.class_id == 11
     assert al_rec_new_cls.model_id == 5 and al_rec_new_cls.class_id == 12
     assert deleted_objs == [target_inactive]
+
+
+def test_ai_fs_12_backbone_routes(monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from src.api.v1.routes.backbones import router as backbones_router
+    from src.infrastructure.db import get_async_db
+
+    b1 = SimpleNamespace(
+        id=1,
+        backbone_tag="mobileclip_s2",
+        embedding_dim=512,
+        input_size=256,
+        artifact_path="weights/classifiers/mobileclip_s2.engine",
+        is_active=True,
+        note="Bootstrap",
+        created_at=None,
+    )
+    b2 = SimpleNamespace(
+        id=2,
+        backbone_tag="mobileclip_b",
+        embedding_dim=512,
+        input_size=224,
+        artifact_path="weights/classifiers/mobileclip_b.pt",
+        is_active=False,
+        note="Candidate",
+        created_at=None,
+    )
+    store = [b1, b2]
+
+    class FakeResult:
+        def __init__(self, rows=None, scalar=None):
+            self._rows = rows or []
+            self._scalar = scalar
+
+        def scalars(self):
+            return self
+
+        def all(self):
+            return self._rows
+
+        def first(self):
+            return self._rows[0] if self._rows else None
+
+        def scalar_one_or_none(self):
+            return self._rows[0] if self._rows else None
+
+        def scalar_one(self):
+            return self._scalar
+
+    class FakeAsyncDB:
+        async def execute(self, stmt):
+            sql = str(stmt)
+            if "count(" in sql.lower():
+                return FakeResult(scalar=0)
+            if "WHERE backbones.is_active" in sql:
+                return FakeResult(rows=[b for b in store if b.is_active])
+            if "WHERE backbones.id" in sql:
+                return FakeResult(rows=[b2])
+            if "WHERE backbones.backbone_tag" in sql:
+                return FakeResult(rows=[])
+            return FakeResult(rows=store)
+
+        def add(self, obj):
+            obj.id = len(store) + 1
+            obj.created_at = None
+            store.append(obj)
+
+        async def commit(self):
+            return None
+
+        async def refresh(self, obj):
+            return None
+
+        async def delete(self, obj):
+            store.remove(obj)
+
+    app = FastAPI()
+    app.include_router(backbones_router, prefix="/api/v1/backbones")
+
+    async def override_db():
+        yield FakeAsyncDB()
+
+    app.dependency_overrides[get_async_db] = override_db
+    client = TestClient(app)
+
+    assert len(client.get("/api/v1/backbones").json()) == 2
+    assert client.get("/api/v1/backbones/active").json()["backbone_tag"] == "mobileclip_s2"
+    created = client.post(
+        "/api/v1/backbones",
+        json={"backbone_tag": "vit_b_16", "embedding_dim": 512, "input_size": 224},
+    )
+    assert created.status_code == 201
+    assert created.json()["backbone_tag"] == "vit_b_16"
+    deleted = client.delete("/api/v1/backbones/2")
+    assert deleted.status_code == 200
+    assert deleted.json()["deleted_backbone_id"] == 2
+
 
 
 

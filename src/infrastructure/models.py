@@ -21,6 +21,23 @@ from pgvector.sqlalchemy import Vector
 Base = declarative_base()
 
 
+class Backbone(Base):
+    __tablename__ = "backbones"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    backbone_tag = Column(String(100), nullable=False, unique=True)
+    embedding_dim = Column(Integer, nullable=False, default=512)
+    input_size = Column(Integer, nullable=False, default=256)
+    artifact_path = Column(String(500), nullable=True)
+    is_active = Column(Boolean, nullable=False, default=False)
+    note = Column(Text, nullable=True)
+    created_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+    )
+
+
 class ModelVersion(Base):
     __tablename__ = "model_versions"
 
@@ -142,6 +159,7 @@ class CandidateEmbedding(Base):
     candidate_id = Column(UUID(as_uuid=True), primary_key=True)
     s3_key = Column(String(500), nullable=False)
     model_id = Column(Integer, ForeignKey("model_versions.id", ondelete="SET NULL"), nullable=True)
+    backbone_id = Column(Integer, ForeignKey("backbones.id", ondelete="SET NULL"), nullable=True)
     embedding = Column(Vector(512), nullable=False)
     created_at = Column(
         DateTime(timezone=True),
@@ -240,8 +258,11 @@ class EvaluationEmbedding(Base):
     __tablename__ = "evaluation_embeddings"
 
     id = Column(Integer, primary_key=True, autoincrement=True)
-    model_id = Column(Integer, ForeignKey("model_versions.id", ondelete="CASCADE"), nullable=False)
-    class_id = Column(Integer, ForeignKey("model_classes.id", ondelete="CASCADE"), nullable=False)
+    model_id = Column(Integer, ForeignKey("model_versions.id", ondelete="SET NULL"), nullable=True)
+    class_id = Column(Integer, ForeignKey("model_classes.id", ondelete="SET NULL"), nullable=True)
+    backbone_id = Column(Integer, ForeignKey("backbones.id", ondelete="RESTRICT"), nullable=True)
+    sign_code = Column(String(50), nullable=True)
+    class_index = Column(Integer, nullable=True)
     split = Column(String(10), nullable=False)
     s3_key = Column(String(500), nullable=True)
     embedding = Column(Vector(512), nullable=False)

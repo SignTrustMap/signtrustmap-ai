@@ -3,13 +3,13 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 from loguru import logger
 import numpy as np
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 import torch
 from src.infrastructure.db import sync_engine
 from src.infrastructure.minio_client import minio_client
-from src.infrastructure.models import EvaluationEmbedding, ModelClass, ModelEvaluationMetric
+from src.infrastructure.models import Backbone, EvaluationEmbedding, ModelClass, ModelEvaluationMetric
 
 
 class Evaluator:
@@ -19,37 +19,81 @@ class Evaluator:
     def load_evaluation_dataset_with_meta(
         self,
         split: str = "TEST",
+        backbone_tag: Optional[str] = None,
+        class_code_to_index: Optional[Dict[str, int]] = None,
     ) -> Tuple[List[int], List[Optional[str]], torch.Tensor, torch.Tensor]:
         split_upper = split.upper()
         with Session(sync_engine) as session:
             stmt = (
                 select(
                     EvaluationEmbedding.id,
+                    EvaluationEmbedding.sign_code,
+                    EvaluationEmbedding.class_index,
+                    ModelClass.sign_code,
                     ModelClass.class_index,
                     EvaluationEmbedding.s3_key,
                     EvaluationEmbedding.embedding,
                 )
-                .join(ModelClass, EvaluationEmbedding.class_id == ModelClass.id)
+                .outerjoin(Backbone, EvaluationEmbedding.backbone_id == Backbone.id)
+                .outerjoin(ModelClass, EvaluationEmbedding.class_id == ModelClass.id)
                 .where(EvaluationEmbedding.split == split_upper)
-                .order_by(EvaluationEmbedding.id)
             )
+            if backbone_tag:
+                stmt = stmt.where(
+                    or_(Backbone.backbone_tag == backbone_tag, EvaluationEmbedding.backbone_id.is_(None))
+                )
+            else:
+                stmt = stmt.where(
+                    or_(Backbone.is_active == True, EvaluationEmbedding.backbone_id.is_(None))
+                )
+            stmt = stmt.order_by(EvaluationEmbedding.id)
             rows = session.execute(stmt).fetchall()
 
         if not rows:
             logger.warning(f"No evaluation samples found for split: {split_upper}")
             return [], [], torch.empty((0, 512), dtype=torch.float32), torch.empty((0,), dtype=torch.long)
 
-        eval_ids = [int(r[0]) for r in rows]
-        targets = torch.tensor([r[1] for r in rows], dtype=torch.long)
-        s3_keys = [r[2] for r in rows]
-        embs_np = np.array([r[3] for r in rows], dtype=np.float32)
+        eval_ids: List[int] = []
+        target_indices: List[int] = []
+        s3_keys: List[Optional[str]] = []
+        emb_vectors: List[Any] = []
+        for eval_id, ee_code, ee_idx, mc_code, mc_idx, sk, emb in rows:
+            resolved_code = ee_code or mc_code
+            if class_code_to_index is not None and resolved_code:
+                if resolved_code not in class_code_to_index:
+                    continue
+                resolved_idx = class_code_to_index[resolved_code]
+            else:
+                resolved_idx = ee_idx if ee_idx is not None else mc_idx
+            if resolved_idx is None:
+                continue
+            eval_ids.append(int(eval_id))
+            target_indices.append(int(resolved_idx))
+            s3_keys.append(sk)
+            emb_vectors.append(emb)
+
+        if not eval_ids:
+            logger.warning(f"No evaluation samples matched target class mapping for split: {split_upper}")
+            return [], [], torch.empty((0, 512), dtype=torch.float32), torch.empty((0,), dtype=torch.long)
+
+        targets = torch.tensor(target_indices, dtype=torch.long)
+        embs_np = np.array(emb_vectors, dtype=np.float32)
         features = torch.tensor(embs_np, dtype=torch.float32)
         features = features / torch.clamp(features.norm(dim=-1, keepdim=True), min=1e-8)
         logger.debug(f"Loaded {len(targets)} samples for split {split_upper} from PostgreSQL")
         return eval_ids, s3_keys, features, targets
 
-    def load_evaluation_dataset(self, split: str = "TEST") -> Tuple[torch.Tensor, torch.Tensor]:
-        _, _, features, targets = self.load_evaluation_dataset_with_meta(split=split)
+    def load_evaluation_dataset(
+        self,
+        split: str = "TEST",
+        backbone_tag: Optional[str] = None,
+        class_code_to_index: Optional[Dict[str, int]] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        _, _, features, targets = self.load_evaluation_dataset_with_meta(
+            split=split,
+            backbone_tag=backbone_tag,
+            class_code_to_index=class_code_to_index,
+        )
         return features, targets
 
     def _run_batched_logits(
@@ -82,7 +126,13 @@ class Evaluator:
         split: str = "TEST",
         batch_size: int = 1024,
     ) -> Dict[str, Any]:
-        eval_ids, s3_keys, features, targets = self.load_evaluation_dataset_with_meta(split=split)
+        class_code_to_index = {
+            meta[0]: idx for idx, meta in class_meta.items() if meta and meta[0]
+        } or None
+        eval_ids, s3_keys, features, targets = self.load_evaluation_dataset_with_meta(
+            split=split,
+            class_code_to_index=class_code_to_index,
+        )
         n_samples = len(targets)
         if n_samples == 0:
             return {
@@ -330,8 +380,14 @@ class Evaluator:
         bias: torch.Tensor,
         split: str = "TEST",
         batch_size: int = 1024,
+        backbone_tag: Optional[str] = None,
+        class_code_to_index: Optional[Dict[str, int]] = None,
     ) -> Dict[str, float]:
-        features, targets = self.load_evaluation_dataset(split=split)
+        features, targets = self.load_evaluation_dataset(
+            split=split,
+            backbone_tag=backbone_tag,
+            class_code_to_index=class_code_to_index,
+        )
         n_samples = len(targets)
         if n_samples == 0:
             return {"top1_accuracy": 0.0, "top5_accuracy": 0.0, "macro_f1": 0.0, "latency_ms": 0.0}
@@ -402,8 +458,16 @@ class Evaluator:
         bias: torch.Tensor,
         split: str = "TEST",
         note: Optional[str] = None,
+        backbone_tag: Optional[str] = None,
+        class_code_to_index: Optional[Dict[str, int]] = None,
     ) -> Dict[str, float]:
-        metrics = self.evaluate_classifier_weights(weights=weights, bias=bias, split=split)
+        metrics = self.evaluate_classifier_weights(
+            weights=weights,
+            bias=bias,
+            split=split,
+            backbone_tag=backbone_tag,
+            class_code_to_index=class_code_to_index,
+        )
         self.persist_metrics(model_id=model_id, metrics=metrics, split=split, note=note)
         return metrics
 

@@ -355,3 +355,32 @@ class ModelDeleteResponse(BaseModel):
     deleted_version_tag: str = Field(..., description="Version tag of the deleted model", examples=["classifier-v2.11"])
     relinked_records: int = Field(0, description="Number of linked records relinked to fallback version", examples=[0])
     deleted_artifacts: List[str] = Field(default_factory=list, description="Local artifact file paths removed from disk")
+
+
+class BackboneVersionItem(BaseModel):
+    id: int = Field(..., description="Backbone primary key ID", examples=[1])
+    backbone_tag: str = Field(..., description="Unique backbone identifier tag", examples=["mobileclip_s2"])
+    embedding_dim: int = Field(512, description="Output feature embedding dimension", examples=[512])
+    input_size: int = Field(256, description="Model input image resolution", examples=[256])
+    artifact_path: Optional[str] = Field(None, description="Backbone weights/engine path", examples=["weights/classifiers/mobileclip_s2.engine"])
+    is_active: bool = Field(False, description="Whether this backbone is currently active", examples=[True])
+    note: Optional[str] = Field(None, description="Optional descriptive note")
+    evaluation_samples_count: int = Field(0, description="Number of evaluation embeddings linked to this backbone", examples=[9144])
+    candidate_embeddings_count: int = Field(0, description="Number of candidate embeddings linked to this backbone", examples=[649])
+    created_at: Optional[str] = Field(None, description="ISO 8601 creation timestamp")
+
+
+class BackboneCreateRequest(BaseModel):
+    backbone_tag: str = Field(..., min_length=1, max_length=100, description="Unique backbone version tag", examples=["mobileclip_s2_v2"])
+    embedding_dim: int = Field(512, ge=64, le=4096, description="Feature embedding dimension")
+    input_size: int = Field(256, ge=64, le=1024, description="Input image resolution")
+    artifact_path: Optional[str] = Field(None, max_length=500, description="Relative path to backbone engine/weights")
+    is_active: bool = Field(False, description="Activate immediately upon registration")
+    note: Optional[str] = Field(None, description="Optional note")
+
+
+class BackboneDeleteResponse(BaseModel):
+    status: str = Field("SUCCESS", description="Operation status", examples=["SUCCESS"])
+    message: str = Field(..., description="Deletion summary message")
+    deleted_backbone_id: int = Field(..., description="ID of the deleted backbone")
+    deleted_backbone_tag: str = Field(..., description="Tag of the deleted backbone")

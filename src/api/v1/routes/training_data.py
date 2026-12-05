@@ -267,10 +267,13 @@ async def get_training_data_status(db: AsyncSession = Depends(get_async_db)):
         "imgsz": 640,
     }
 
-    active_cls_id = active_cls.id if active_cls else 2
-    active_class_stmt = select(ModelClass.sign_code).where(ModelClass.model_id == active_cls_id)
-    active_class_res = await db.execute(active_class_stmt)
-    active_sign_codes = {r[0] for r in active_class_res.fetchall() if r[0]}
+    active_cls_id = active_cls.id if active_cls else None
+    if active_cls_id is not None:
+        active_class_stmt = select(ModelClass.sign_code).where(ModelClass.model_id == active_cls_id)
+        active_class_res = await db.execute(active_class_stmt)
+        active_sign_codes = {r[0] for r in active_class_res.fetchall() if r[0]}
+    else:
+        active_sign_codes = set()
 
     verified_counts_by_code: Dict[str, int] = {}
     for item in verified_map.values():

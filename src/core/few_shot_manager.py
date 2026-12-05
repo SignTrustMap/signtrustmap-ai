@@ -368,7 +368,7 @@ class FewShotSupportManager:
                 return {"sample_count": int(count), "max_id": int(max_id), "model_id": target_model_id}
         except Exception as e:
             logger.warning(f"Could not load support shots metadata: {e}")
-            return {"sample_count": 0, "max_id": 0, "model_id": model_id if model_id is not None else 2}
+            return {"sample_count": 0, "max_id": 0, "model_id": model_id if model_id is not None else 0}
 
     def build_and_save_timo_classifier(
         self,
@@ -594,8 +594,17 @@ class FewShotSupportManager:
                 .order_by(ModelVersion.id.desc())
                 .first()
             )
-            active_ref_id = active_ver.id if active_ver else 2
+            if not active_ver:
+                active_ver = (
+                    session.query(ModelVersion)
+                    .filter(ModelVersion.model_type == "CLASSIFIER")
+                    .order_by(ModelVersion.id.desc())
+                    .first()
+                )
+            active_ref_id = active_ver.id if active_ver else None
             ref_model_id = base_model_id if base_model_id is not None else active_ref_id
+            if ref_model_id is None:
+                raise RuntimeError("No baseline classifier version found in database.")
 
             class_stmt = (
                 select(ModelClass.id, ModelClass.class_index, ModelClass.sign_code, ModelClass.class_name)
@@ -1003,6 +1012,7 @@ class FewShotSupportManager:
             bias=b_timo,
             split="TEST",
             note=note,
+            class_code_to_index={code: idx for idx, code in idx_to_sign_code.items()},
         )
         eval_ms = round((time.perf_counter() - t0_eval) * 1000.0, 2)
 
