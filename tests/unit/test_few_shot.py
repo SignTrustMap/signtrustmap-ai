@@ -318,3 +318,151 @@ def test_ai_fs_09_class_manager_resolves_new_class_metadata(tmp_path: Path):
     assert meta["I.407b"]["name_vi"] == "Đường một chiều"
     assert meta["I.407b"]["category"] == "INDICATION"
 
+
+def test_ai_fs_10_rebuild_deduplicates_cross_class_and_preserves_stable_medoids(tmp_path: Path, monkeypatch):
+    import src.core.few_shot_manager as fsm_module
+    from src.infrastructure.models import ModelClass, SupportShot
+
+    fake_base = tmp_path / "repo"
+    (fake_base / "working" / "data").mkdir(parents=True, exist_ok=True)
+    (fake_base / "working" / "embeddings").mkdir(parents=True, exist_ok=True)
+
+    (fake_base / "working" / "data" / "verified_signs_cache.json").write_text(
+        json.dumps(
+            {
+                "cand-shared": {
+                    "sign_code": "R.302b",
+                    "name_en": "Keep left",
+                    "name_vi": "Phải đi vòng sang bên trái",
+                    "s3_key": "stm-sign-crops/candidates/shared.jpg",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    cfg = MagicMock()
+    cfg.classifier_prompt_template = "a photo of a {} traffic sign."
+    cfg.get.return_value = {}
+    manager = FewShotSupportManager(config=cfg)
+
+    monkeypatch.setattr(fsm_module, "sync_verified_candidates_from_backend", lambda: 1)
+    monkeypatch.setattr(
+        fsm_module,
+        "fetch_catalog_support_shots_from_backend",
+        lambda: {
+            "P.123b": [
+                {"s3_key": "stm-sign-crops/candidates/cat-extra-1.jpg", "role": "MEDOID", "is_pinned": False},
+                {"s3_key": "stm-sign-crops/candidates/cat-extra-2.jpg", "role": "MEDOID", "is_pinned": False},
+                {"s3_key": "support_shots/P.123b/sample_01.jpg", "role": "MEDOID", "is_pinned": False},
+            ]
+        },
+    )
+    monkeypatch.setattr(fsm_module, "compute_embedding_from_s3_key", lambda sk: np.ones(8, dtype=np.float32))
+    monkeypatch.setattr(fsm_module.minio_client, "list_bucket_keys", lambda bucket: None)
+    monkeypatch.setattr(
+        fsm_module.evaluator,
+        "evaluate_and_persist",
+        lambda **kwargs: {"top1_accuracy": 71.5, "top5_accuracy": 87.0, "macro_f1": 0.71, "latency_ms": 0.01},
+    )
+    monkeypatch.setattr(fsm_module.evaluator, "get_metrics_for_model", lambda **kwargs: [])
+
+    class FakeClassifier:
+        def _encode_prompts(self, prompts):
+            return torch.ones((len(prompts), 8), dtype=torch.float32)
+
+    import src.core.model_manager as mm_module
+
+    monkeypatch.setattr(mm_module.model_manager, "get_classifier", lambda: FakeClassifier())
+
+    v0 = np.array([1.0, 0, 0, 0, 0, 0, 0, 0], dtype=np.float32)
+    v1 = np.array([0, 1.0, 0, 0, 0, 0, 0, 0], dtype=np.float32)
+    saved_objects = []
+
+    class FakeQuery:
+        def __init__(self, first_obj):
+            self._first = first_obj
+
+        def filter(self, *args, **kwargs):
+            return self
+
+        def order_by(self, *args, **kwargs):
+            return self
+
+        def first(self):
+            return self._first
+
+        def update(self, *args, **kwargs):
+            return 1
+
+    p123b_supp = [
+        (1, "MEDOID", v0.tolist(), f"support_shots/P.123b/sample_{i:02d}.jpg")
+        for i in range(1, 13)
+    ]
+    r301b_supp = [
+        (0, "MEDOID", v0.tolist(), "candidates/shared.jpg"),
+        (0, "MEDOID", v0.tolist(), "support_shots/R.301b/sample_01.jpg"),
+    ]
+
+    class FakeSession:
+        def __init__(self, engine):
+            self._next_id = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def query(self, model):
+            return FakeQuery(SimpleNamespace(id=5, version_tag="classifier-v2.1"))
+
+        def execute(self, stmt):
+            sql_text = str(stmt)
+            res = MagicMock()
+            if "FROM model_versions" in sql_text:
+                res.all.return_value = [("classifier-v2.1",)]
+            elif "FROM model_classes" in sql_text and "text_embeddings" not in sql_text and "support_shots" not in sql_text:
+                res.fetchall.return_value = [
+                    (10, 0, "R.301b", "Keep right"),
+                    (11, 1, "P.123b", "No turn right"),
+                ]
+            elif "FROM candidate_embeddings" in sql_text:
+                res.fetchall.return_value = [("cand-shared", v1.tolist(), "stm-sign-crops/candidates/shared.jpg")]
+            elif "FROM support_shots" in sql_text:
+                res.fetchall.return_value = r301b_supp + p123b_supp
+            elif "FROM text_embeddings" in sql_text:
+                res.fetchall.return_value = [(0, v0.tolist()), (1, v0.tolist())]
+            else:
+                res.fetchall.return_value = []
+            return res
+
+        def add(self, obj):
+            if getattr(obj, "id", None) is None:
+                obj.id = self._next_id
+                self._next_id += 1
+            saved_objects.append(obj)
+
+        def flush(self):
+            return None
+
+        def commit(self):
+            return None
+
+    monkeypatch.setattr(fsm_module, "Session", FakeSession)
+    monkeypatch.setattr(fsm_module, "Path", lambda *args: fake_base / "src" / "core" / "few_shot_manager.py")
+
+    res = manager.rebuild_classifier_from_verified_candidates(version_tag="classifier-v2.12")
+    assert res["status"] == "SUCCESS"
+
+    saved_classes = {o.id: o.sign_code for o in saved_objects if isinstance(o, ModelClass)}
+    shots_by_code = {}
+    for o in saved_objects:
+        if isinstance(o, SupportShot):
+            shots_by_code.setdefault(saved_classes[o.class_id], []).append(o.s3_key)
+
+    assert "candidates/shared.jpg" not in shots_by_code["R.301b"]
+    assert "stm-sign-crops/candidates/shared.jpg" in shots_by_code["R.302b"]
+    assert shots_by_code["P.123b"] == [f"support_shots/P.123b/sample_{i:02d}.jpg" for i in range(1, 13)]
+
+

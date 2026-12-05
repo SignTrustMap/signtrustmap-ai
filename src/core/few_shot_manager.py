@@ -75,6 +75,24 @@ def compute_sharpness(img_bgr: np.ndarray) -> float:
     return float(cv2.Laplacian(gray, cv2.CV_64F).var())
 
 
+def canonicalize_shot_key(s3_key: Optional[str]) -> str:
+    """Returns a bucket-qualified canonical S3 key for deduplication across classes."""
+    clean = (s3_key or "").strip().lstrip("/")
+    if not clean:
+        return ""
+    bucket, obj_key = minio_client.resolve_s3_location(clean)
+    return f"{bucket}/{obj_key}"
+
+
+def classify_shot_source(s3_key: Optional[str]) -> str:
+    """Classifies whether a support shot originated from verified candidates or baseline."""
+    clean = (s3_key or "").strip().lstrip("/")
+    if not clean:
+        return "baseline"
+    _, obj_key = minio_client.resolve_s3_location(clean)
+    return "verified_candidate" if obj_key.startswith("candidates/") else "baseline"
+
+
 class FewShotSupportManager:
     """
     Manages Configurable Few-Shot Support Pools and TIMO Collapsed Classifier calculation
@@ -636,7 +654,9 @@ class FewShotSupportManager:
                 raise ValueError(f"Missing s3_key for baseline support shot in class_index={c_idx}")
             arr = np.array(emb, dtype=np.float32)
             norm_key = shot_s3_key.lstrip("/")
+            canon_key = canonicalize_shot_key(norm_key)
             known_embs_by_s3_key[norm_key] = arr
+            known_embs_by_s3_key[canon_key] = arr
             known_embs_by_s3_key[f"{settings.MINIO_CATALOG_BUCKET}/{norm_key}"] = arr
             if role == "ANCHOR":
                 baseline_anchors[c_idx].append((arr, shot_s3_key))
@@ -645,7 +665,9 @@ class FewShotSupportManager:
 
         for item in verified_cand_pool:
             norm_key = item["s3_key"].lstrip("/")
+            canon_key = canonicalize_shot_key(norm_key)
             known_embs_by_s3_key[norm_key] = item["embedding"]
+            known_embs_by_s3_key[canon_key] = item["embedding"]
             known_embs_by_s3_key[f"{settings.MINIO_OUTPUT_BUCKET}/{norm_key}"] = item["embedding"]
 
         catalog_resolved_by_code: Dict[str, Tuple[List[Tuple[np.ndarray, str]], List[Tuple[np.ndarray, str]]]] = {}
@@ -660,21 +682,25 @@ class FewShotSupportManager:
                 seen_keys = set()
                 for cs in cat_shots:
                     sk = cs["s3_key"].lstrip("/")
-                    if sk in seen_keys or sk in failed_s3_keys:
+                    canon_sk = canonicalize_shot_key(sk)
+                    if canon_sk in seen_keys or canon_sk in failed_s3_keys:
                         continue
-                    seen_keys.add(sk)
-                    emb_arr = known_embs_by_s3_key.get(sk)
+                    seen_keys.add(canon_sk)
+                    emb_arr = known_embs_by_s3_key.get(canon_sk)
+                    if emb_arr is None:
+                        emb_arr = known_embs_by_s3_key.get(sk)
                     if emb_arr is None:
                         if existing_catalog_keys is not None:
                             bucket, obj_key = minio_client.resolve_s3_location(sk)
                             if bucket == settings.MINIO_CATALOG_BUCKET and obj_key not in existing_catalog_keys:
-                                failed_s3_keys.add(sk)
+                                failed_s3_keys.add(canon_sk)
                                 continue
                         emb_arr = compute_embedding_from_s3_key(sk)
                         if emb_arr is not None:
                             known_embs_by_s3_key[sk] = emb_arr
+                            known_embs_by_s3_key[canon_sk] = emb_arr
                         else:
-                            failed_s3_keys.add(sk)
+                            failed_s3_keys.add(canon_sk)
                     if emb_arr is None:
                         continue
                     if cs["role"] == "ANCHOR" or cs["is_pinned"]:
@@ -702,14 +728,62 @@ class FewShotSupportManager:
         if new_class_indices:
             logger.info(f"Registering {len(new_class_indices)} new traffic sign class(es) into classifier rebuild: {sorted(new_codes_set)}")
 
+        idx_to_sign_code: Dict[int, str] = {r[1]: r[2] for r in class_rows if r[2]}
+        authoritative_code_by_key: Dict[str, str] = {}
+        for sc, (cat_anchors, cat_medoids) in catalog_resolved_by_code.items():
+            for _, sk in cat_anchors + cat_medoids:
+                ck = canonicalize_shot_key(sk)
+                if ck:
+                    authoritative_code_by_key[ck] = sc
+        for item in verified_cand_pool:
+            ck = canonicalize_shot_key(item["s3_key"])
+            if ck:
+                authoritative_code_by_key[ck] = item["sign_code"]
+
+        removed_from_class: Dict[int, bool] = {}
+        for c_idx, c_code in idx_to_sign_code.items():
+            kept_anchors = []
+            for emb_arr, sk in baseline_anchors.get(c_idx, []):
+                ck = canonicalize_shot_key(sk)
+                owner = authoritative_code_by_key.get(ck)
+                if owner is not None and owner != c_code:
+                    removed_from_class[c_idx] = True
+                    continue
+                kept_anchors.append((emb_arr, sk))
+            baseline_anchors[c_idx] = kept_anchors
+
+            kept_medoids = []
+            for emb_arr, sk in baseline_medoids.get(c_idx, []):
+                ck = canonicalize_shot_key(sk)
+                owner = authoritative_code_by_key.get(ck)
+                if owner is not None and owner != c_code:
+                    removed_from_class[c_idx] = True
+                    continue
+                kept_medoids.append((emb_arr, sk))
+            baseline_medoids[c_idx] = kept_medoids
+
+        if removed_from_class:
+            logger.info(f"Pruned reassigned cross-class shots from {len(removed_from_class)} baseline class(es)")
+
         for sc, (cat_anchors, cat_medoids) in catalog_resolved_by_code.items():
             if sc not in sign_code_to_class:
                 continue
             _, c_idx = sign_code_to_class[sc]
             if cat_anchors:
-                baseline_anchors[c_idx] = cat_anchors
+                baseline_anchors[c_idx] = [
+                    (emb_arr, sk)
+                    for emb_arr, sk in cat_anchors
+                    if authoritative_code_by_key.get(canonicalize_shot_key(sk), sc) == sc
+                ]
             if cat_medoids:
-                baseline_medoids[c_idx] = cat_medoids
+                existing_medoids = list(baseline_medoids.get(c_idx, []))
+                existing_keys = {canonicalize_shot_key(sk) for _, sk in existing_medoids}
+                for emb_arr, sk in cat_medoids:
+                    ck = canonicalize_shot_key(sk)
+                    if ck and ck not in existing_keys and authoritative_code_by_key.get(ck, sc) == sc:
+                        existing_keys.add(ck)
+                        existing_medoids.append((emb_arr, sk))
+                baseline_medoids[c_idx] = existing_medoids
 
         matched_candidates = []
         for item in verified_cand_pool:
@@ -762,10 +836,17 @@ class FewShotSupportManager:
         final_support_keys: List[np.ndarray] = []
         final_support_labels: List[int] = []
         final_shots_metadata: List[Tuple[int, str, str, List[float]]] = []
+        global_seen_keys: set[str] = set()
 
         for c_idx in sorted(class_index_to_id.keys()):
+            c_code = idx_to_sign_code.get(c_idx)
             anchors = baseline_anchors.get(c_idx, [])[:target_anchors]
             for a_emb, a_s3_key in anchors:
+                canon_a_key = canonicalize_shot_key(a_s3_key)
+                if canon_a_key:
+                    if canon_a_key in global_seen_keys:
+                        continue
+                    global_seen_keys.add(canon_a_key)
                 final_support_keys.append(a_emb)
                 final_support_labels.append(c_idx)
                 final_shots_metadata.append((c_idx, "ANCHOR", a_s3_key, a_emb.tolist()))
@@ -773,16 +854,27 @@ class FewShotSupportManager:
             medoid_pool: List[Tuple[np.ndarray, str]] = []
             seen_medoid_keys = set()
             for m_emb, m_s3_key in baseline_medoids.get(c_idx, []) + cand_by_class.get(c_idx, []):
-                norm_m_key = (m_s3_key or "").lstrip("/")
-                if norm_m_key and norm_m_key in seen_medoid_keys:
-                    continue
-                if norm_m_key:
-                    seen_medoid_keys.add(norm_m_key)
+                canon_m_key = canonicalize_shot_key(m_s3_key)
+                if canon_m_key:
+                    if canon_m_key in seen_medoid_keys or canon_m_key in global_seen_keys:
+                        continue
+                    owner = authoritative_code_by_key.get(canon_m_key)
+                    if owner is not None and c_code is not None and owner != c_code:
+                        continue
+                    seen_medoid_keys.add(canon_m_key)
                 medoid_pool.append((m_emb, m_s3_key))
             if not medoid_pool:
                 continue
 
-            if len(medoid_pool) <= target_medoids:
+            needs_reselect = (
+                c_idx in new_class_indices
+                or bool(cand_by_class.get(c_idx))
+                or bool(removed_from_class.get(c_idx))
+                or len(baseline_medoids.get(c_idx, [])) < target_medoids
+            )
+            if not needs_reselect and len(medoid_pool) >= target_medoids:
+                chosen_medoids = medoid_pool[:target_medoids]
+            elif len(medoid_pool) <= target_medoids:
                 chosen_medoids = medoid_pool
             else:
                 med_arr = np.array([m_emb for m_emb, _ in medoid_pool])
@@ -812,6 +904,9 @@ class FewShotSupportManager:
                 chosen_medoids = [medoid_pool[i] for i in chosen_indices[:target_medoids]]
 
             for m_emb, m_s3_key in chosen_medoids:
+                canon_m_key = canonicalize_shot_key(m_s3_key)
+                if canon_m_key:
+                    global_seen_keys.add(canon_m_key)
                 final_support_keys.append(m_emb)
                 final_support_labels.append(c_idx)
                 final_shots_metadata.append((c_idx, "MEDOID", m_s3_key, m_emb.tolist()))
@@ -1126,7 +1221,7 @@ class FewShotSupportManager:
                         "role": role,
                         "s3_key": sk,
                         "image_url": minio_client.build_public_url(sk),
-                        "source": "verified_candidate" if sk.startswith("candidates/") else "baseline",
+                        "source": classify_shot_source(sk),
                     })
                 return grouped
 

@@ -18,7 +18,7 @@ from src.api.schemas.models import (
     ModelVersionItem,
 )
 from src.core.evaluator import evaluator
-from src.core.few_shot_manager import few_shot_manager
+from src.core.few_shot_manager import classify_shot_source, few_shot_manager
 from src.infrastructure.db import get_async_db
 from src.infrastructure.minio_client import minio_client
 from src.infrastructure.models import ModelClass, ModelEvaluationMetric, ModelVersion, SupportShot
@@ -151,7 +151,7 @@ async def get_active_classifier_support_shots(
             "role": role,
             "s3_key": sk,
             "image_url": minio_client.build_public_url(sk) if sk else None,
-            "source": "verified_candidate" if (sk or "").startswith("candidates/") else "baseline",
+            "source": classify_shot_source(sk),
         }
         for sc, c_idx, shot_id, role, sk in rows
     ]
