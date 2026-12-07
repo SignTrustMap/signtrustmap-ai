@@ -115,6 +115,45 @@ class ModelEvaluationMetric(Base):
     )
 
 
+class ClassifierEvaluationComparison(Base):
+    __tablename__ = "classifier_evaluation_comparisons"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    version_id = Column(
+        Integer,
+        ForeignKey("model_versions.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    compare_to_version_id = Column(
+        Integer,
+        ForeignKey("model_versions.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    split = Column(String(20), nullable=False)
+    sample_count = Column(Integer, nullable=False)
+    overall = Column(JSONB, nullable=False)
+    overall_items = Column(JSONB, nullable=False)
+    class_deltas = Column(JSONB, nullable=False)
+    confusion_diffs = Column(JSONB, nullable=False)
+    sample_diffs = Column(JSONB, nullable=False)
+    summary = Column(JSONB, nullable=False)
+    created_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+    )
+
+    __table_args__ = (
+        Index(
+            "classifier_eval_comparisons_ver_ref_split_idx",
+            "version_id",
+            "compare_to_version_id",
+            "split",
+            unique=True,
+        ),
+    )
+
+
 class ModelClass(Base):
     __tablename__ = "model_classes"
 

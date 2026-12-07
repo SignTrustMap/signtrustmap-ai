@@ -10,6 +10,7 @@ from loguru import logger
 import numpy as np
 from scipy.spatial.distance import cdist
 from sqlalchemy import func, or_, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 import torch
 
@@ -27,6 +28,7 @@ from src.infrastructure.minio_client import minio_client
 from src.infrastructure.models import (
     ActiveLearningRecord,
     CandidateEmbedding,
+    ClassifierEvaluationComparison,
     ModelArtifact,
     ModelClass,
     ModelEvaluationMetric,
@@ -1272,6 +1274,35 @@ class FewShotSupportManager:
         split: str = "TEST",
     ) -> Dict[str, Any]:
         (ver_id, ver_tag), (ref_id, ref_tag) = self.resolve_classifier_version_pair(version_id, compare_to_id)
+        split_upper = split.upper()
+
+        with Session(sync_engine) as session:
+            cached = session.execute(
+                select(ClassifierEvaluationComparison).where(
+                    ClassifierEvaluationComparison.version_id == ver_id,
+                    ClassifierEvaluationComparison.compare_to_version_id == ref_id,
+                    ClassifierEvaluationComparison.split == split_upper,
+                )
+            ).scalar_one_or_none()
+            if cached is not None:
+                logger.debug(
+                    f"Loaded cached classifier comparison #{ver_id} vs #{ref_id} ({split_upper}) from PostgreSQL"
+                )
+                return {
+                    "version_id": ver_id,
+                    "version_tag": ver_tag,
+                    "compare_to_version_id": ref_id,
+                    "compare_to_version_tag": ref_tag,
+                    "split": split_upper,
+                    "sample_count": cached.sample_count,
+                    "overall": cached.overall,
+                    "overall_items": cached.overall_items,
+                    "class_deltas": cached.class_deltas,
+                    "confusion_diffs": cached.confusion_diffs,
+                    "sample_diffs": cached.sample_diffs,
+                    "summary": cached.summary,
+                }
+
         w_after, b_after, _ = self.load_timo_weights_for_version(ver_id)
         w_before, b_before, _ = self.load_timo_weights_for_version(ref_id)
 
@@ -1289,13 +1320,49 @@ class FewShotSupportManager:
             weights_after=w_after,
             bias_after=b_after,
             class_meta=class_meta,
-            split=split,
+            split=split_upper,
         )
         comp["version_id"] = ver_id
         comp["version_tag"] = ver_tag
         comp["compare_to_version_id"] = ref_id
         comp["compare_to_version_tag"] = ref_tag
-        comp["split"] = split.upper()
+        comp["split"] = split_upper
+
+        if comp.get("sample_count", 0) > 0:
+            now = datetime.now(timezone.utc)
+            with Session(sync_engine) as session:
+                stmt = pg_insert(ClassifierEvaluationComparison).values(
+                    version_id=ver_id,
+                    compare_to_version_id=ref_id,
+                    split=split_upper,
+                    sample_count=comp["sample_count"],
+                    overall=comp["overall"],
+                    overall_items=comp.get("overall_items", []),
+                    class_deltas=comp["class_deltas"],
+                    confusion_diffs=comp["confusion_diffs"],
+                    sample_diffs=comp["sample_diffs"],
+                    summary=comp["summary"],
+                    created_at=now,
+                )
+                stmt = stmt.on_conflict_do_update(
+                    index_elements=["version_id", "compare_to_version_id", "split"],
+                    set_={
+                        "sample_count": stmt.excluded.sample_count,
+                        "overall": stmt.excluded.overall,
+                        "overall_items": stmt.excluded.overall_items,
+                        "class_deltas": stmt.excluded.class_deltas,
+                        "confusion_diffs": stmt.excluded.confusion_diffs,
+                        "sample_diffs": stmt.excluded.sample_diffs,
+                        "summary": stmt.excluded.summary,
+                        "created_at": stmt.excluded.created_at,
+                    },
+                )
+                session.execute(stmt)
+                session.commit()
+            logger.info(
+                f"Saved classifier comparison #{ver_id} vs #{ref_id} ({split_upper}, {comp['sample_count']} samples) to PostgreSQL"
+            )
+
         return comp
 
     def deploy_classifier_version(self, version_id: int) -> Dict[str, Any]:
