@@ -12,6 +12,7 @@ from src.infrastructure.models import (
     ActiveLearningContextualPrior,
     ActiveLearningRecord,
     CandidateEmbedding,
+    ModelVersion,
 )
 
 
@@ -23,13 +24,23 @@ def hybrid_selector():
 def _insert_test_candidates(cids: List[uuid.UUID], feature_dim: int = 512) -> None:
     rng = np.random.RandomState(42)
     with get_sync_db() as session:
+        model_ver = (
+            session.query(ModelVersion)
+            .filter(ModelVersion.model_type == "CLASSIFIER", ModelVersion.is_active == True)
+            .order_by(ModelVersion.id.desc())
+            .first()
+        )
+        if model_ver is None:
+            model_ver = session.query(ModelVersion).order_by(ModelVersion.id.asc()).first()
+        assert model_ver is not None, "No ModelVersion found in test database"
+        target_model_id = model_ver.id
         for idx, cid in enumerate(cids):
             vec = rng.randn(feature_dim).astype(np.float32)
             vec /= np.linalg.norm(vec)
             ce = CandidateEmbedding(
                 candidate_id=cid,
                 s3_key=f"test_run/cand_{idx}.jpg",
-                model_id=2,
+                model_id=target_model_id,
                 embedding=vec.tolist(),
             )
             session.merge(ce)
@@ -162,7 +173,7 @@ def test_ai_hybrid_04_corner_case_n_ge_3k(hybrid_selector: HybridALSelector):
 
 def test_ai_hybrid_05_prior_snapshot_and_freeze(hybrid_selector: HybridALSelector):
     run_id = f"test_prior_snap_{uuid.uuid4().hex[:8]}"
-    model_id = 2
+    model_id = hybrid_selector.get_active_classifier_model_id()
     probs = np.random.RandomState(42).dirichlet(np.ones(10), size=15)
 
     try:

@@ -470,6 +470,19 @@ class FewShotSupportManager:
         logger.info(f"TIMO Collapsed Classifier weights saved to {out_path} (weights shape: {list(w_timo.shape)}, bias shape: {list(b_timo.shape)})")
         return out_path
 
+    def build_timo_classifier(
+        self,
+        model_id: Optional[int] = None,
+        save_cache: bool = True,
+        device: Optional[str] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        out_path = self.build_and_save_timo_classifier(
+            device=device,
+            model_id=model_id,
+        )
+        ckpt = torch.load(out_path, map_location=device if device is not None else "cpu")
+        return ckpt["weights"], ckpt["bias"]
+
     @staticmethod
     def _load_catalog_metadata_map(
         base_dir: Path,

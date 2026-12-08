@@ -79,6 +79,8 @@ async def rebuild_classifier_weights(
             "message": "TIMO classifier weights successfully rebuilt and hot-reloaded into memory",
             "classes_count": num_classes,
             "feature_dim": feature_dim,
+            "weights_shape": list(timo_weights.shape) if timo_weights is not None else [0, 0],
+            "bias_shape": list(timo_bias.shape) if timo_bias is not None else [0],
             "device": str(classifier.device),
         }
     except Exception as e:

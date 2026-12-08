@@ -15,18 +15,23 @@ def test_export_schema_dict_content():
     data = export_schema_dict()
     assert isinstance(data, dict)
     expected_tables = {
+        "backbones",
         "model_versions",
-        "active_learning_selections",
+        "active_learning_records",
+        "active_learning_contextual_priors",
+        "candidate_embeddings",
         "model_artifacts",
         "model_classes",
         "model_evaluation_metrics",
+        "classifier_evaluation_comparisons",
         "ai_system_configs",
         "support_shots",
         "text_embeddings",
         "evaluation_embeddings",
+        "inference_test_runs",
     }
     assert expected_tables.issubset(set(data.keys()))
-    assert "candidate_embeddings" not in data
+    assert "active_learning_selections" not in data
     for table_name in expected_tables:
         assert "columns" in data[table_name]
         assert "foreign_keys" in data[table_name]
@@ -41,10 +46,11 @@ def test_export_schema_dict_content():
     assert mv_cols["is_active"]["type"] == "BOOLEAN"
     assert mv_cols["is_active"]["default"] is False
 
-    al_cols = {c["name"]: c for c in data["active_learning_selections"]["columns"]}
-    assert al_cols["selection_reason"]["type"] == "ENUM"
-    assert al_cols["selection_reason"]["enum_values"] == ["UNCERTAIN", "HIGH_CONFIDENCE"]
-    assert al_cols["selected_at"]["default"] == "CURRENT_TIMESTAMP"
+    al_cols = {c["name"]: c for c in data["active_learning_records"]["columns"]}
+    assert "strategy" in al_cols
+    assert "acquisition_score" in al_cols
+    assert "candidate_id" in al_cols
+    assert al_cols["created_at"]["default"] == "CURRENT_TIMESTAMP"
     logger.info("Structured schema dictionary verified successfully.")
 
 
@@ -53,13 +59,14 @@ def test_api_get_db_schema(api_client: TestClient):
     assert response.status_code == 200
     payload = response.json()
     assert payload["dialect"] == "postgresql"
-    assert payload["tables_count"] >= 9
+    assert payload["tables_count"] >= 14
     assert isinstance(payload["tables"], dict)
     assert "model_versions" in payload["tables"]
     assert "support_shots" in payload["tables"]
     assert "text_embeddings" in payload["tables"]
     assert "evaluation_embeddings" in payload["tables"]
-    assert "candidate_embeddings" not in payload["tables"]
+    assert "candidate_embeddings" in payload["tables"]
+    assert "active_learning_records" in payload["tables"]
 
     cols = {c["name"]: c for c in payload["tables"]["model_versions"]["columns"]}
     assert cols["model_type"]["type"] == "ENUM"

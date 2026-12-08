@@ -140,12 +140,13 @@ def test_video_pipeline_generates_candidate_id(monkeypatch: pytest.MonkeyPatch, 
     dummy_frame = np.zeros((100, 100, 3), dtype=np.uint8)
     fake_cap = MagicMock()
     fake_cap.isOpened.return_value = True
+    fake_cap.read.return_value = (True, dummy_frame)
     fake_cap.get.side_effect = lambda prop: 30.0 if prop == 5 else 100.0
     def mock_extract(vpath, fidx, outpath):
         Path(outpath).touch()
         return True
 
-    def mock_imwrite(outpath, img):
+    def mock_imwrite(outpath, img, *args, **kwargs):
         Path(outpath).touch()
         return True
 

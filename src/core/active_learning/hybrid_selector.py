@@ -18,6 +18,7 @@ from src.infrastructure.models import (
     ActiveLearningContextualPrior,
     ActiveLearningRecord,
     CandidateEmbedding,
+    ModelClass,
     ModelVersion,
     SupportShot,
 )
@@ -53,21 +54,25 @@ class HybridALSelector:
         return 2
 
     def get_timo_parameters(self, model_id: Optional[int] = None) -> Tuple[torch.Tensor, torch.Tensor]:
-        classifier = model_manager.get_classifier()
-        if classifier is not None:
+        resolved_model_id = model_id or self.get_active_classifier_model_id()
+        loaded_classifier = getattr(model_manager, "_classifier", None)
+        if loaded_classifier is not None and model_id is None:
             try:
-                w, b = classifier.get_timo_parameters()
+                w, b = loaded_classifier.get_timo_parameters()
                 if w is not None and b is not None:
                     return w.to(self.device), b.to(self.device)
             except Exception as e:
                 logger.warning(f"Error fetching TIMO parameters from loaded classifier: {e}")
 
-        w_cache, b_cache = few_shot_manager.get_timo_classifier(model_id=model_id or self.get_active_classifier_model_id())
-        if w_cache is not None and b_cache is not None:
-            return w_cache.to(self.device), b_cache.to(self.device)
+        try:
+            w_cache, b_cache, _ = few_shot_manager.load_timo_weights_for_version(resolved_model_id)
+            if w_cache is not None and b_cache is not None:
+                return w_cache.to(self.device), b_cache.to(self.device)
+        except Exception as e:
+            logger.debug(f"Could not load cached TIMO weights for model_id={resolved_model_id}: {e}")
 
         w_built, b_built = few_shot_manager.build_timo_classifier(
-            model_id=model_id or self.get_active_classifier_model_id(),
+            model_id=resolved_model_id,
             save_cache=True,
         )
         return w_built.to(self.device), b_built.to(self.device)
@@ -212,8 +217,10 @@ class HybridALSelector:
 
         if save_db:
             with get_sync_db() as session:
+                class_id_map = self._resolve_model_class_id_map(session, model_id)
                 for s in scored_records:
                     cid = uuid.UUID(s["candidate_id"])
+                    resolved_class_id = class_id_map.get(s["class_id"])
                     stmt = select(ActiveLearningRecord).where(
                         ActiveLearningRecord.candidate_id == cid,
                         ActiveLearningRecord.model_id == model_id,
@@ -225,13 +232,13 @@ class HybridALSelector:
                         existing.flip_count = s["flip_count"]
                         existing.flip_classes = s["flip_classes"]
                         existing.calibrated_entropy = s["calibrated_entropy"]
-                        existing.class_id = s["class_id"]
+                        existing.class_id = resolved_class_id
                         existing.classify_confidence = s["classify_confidence"]
                     else:
                         rec = ActiveLearningRecord(
                             candidate_id=cid,
                             model_id=model_id,
-                            class_id=s["class_id"],
+                            class_id=resolved_class_id,
                             box_xyxy=s["box_xyxy"],
                             detect_confidence=s["detect_confidence"],
                             classify_confidence=s["classify_confidence"],
@@ -452,6 +459,13 @@ class HybridALSelector:
             "selected_candidates": selected_items,
         }
 
+    @staticmethod
+    def _resolve_model_class_id_map(session: Any, model_id: int) -> Dict[int, int]:
+        rows = session.execute(
+            select(ModelClass.class_index, ModelClass.id).where(ModelClass.model_id == model_id)
+        ).all()
+        return {int(r[0]): int(r[1]) for r in rows}
+
     def _persist_selection_results(
         self,
         run_id: str,
@@ -463,11 +477,13 @@ class HybridALSelector:
     ) -> None:
         try:
             with get_sync_db() as session:
+                class_id_map = self._resolve_model_class_id_map(session, model_id)
                 selected_cid_set = {uuid.UUID(s["candidate_id"]) for s in selected_items}
                 item_map = {uuid.UUID(s["candidate_id"]): s for s in selected_items}
 
                 for c in candidates_data:
                     cid = c["candidate_id"]
+                    resolved_class_id = class_id_map.get(c.get("predicted_class_id"))
                     stmt = select(ActiveLearningRecord).where(
                         ActiveLearningRecord.candidate_id == cid,
                         ActiveLearningRecord.model_id == model_id,
@@ -484,7 +500,8 @@ class HybridALSelector:
                         rec.flip_count = c.get("flip_count", rec.flip_count)
                         rec.flip_classes = c.get("flip_classes", rec.flip_classes)
                         rec.calibrated_entropy = c.get("calibrated_entropy", rec.calibrated_entropy)
-                        rec.class_id = c.get("predicted_class_id", rec.class_id)
+                        if resolved_class_id is not None:
+                            rec.class_id = resolved_class_id
                         rec.classify_confidence = c.get("classify_confidence", rec.classify_confidence)
                         if item_meta:
                             rec.cluster_id = item_meta.get("cluster_id")
@@ -496,7 +513,7 @@ class HybridALSelector:
                         new_rec = ActiveLearningRecord(
                             candidate_id=cid,
                             model_id=model_id,
-                            class_id=c.get("predicted_class_id", 0),
+                            class_id=resolved_class_id,
                             box_xyxy=c.get("box_xyxy", [0.0, 0.0, 0.0, 0.0]),
                             detect_confidence=c.get("detect_confidence", 0.0),
                             classify_confidence=c.get("classify_confidence", 0.0),
