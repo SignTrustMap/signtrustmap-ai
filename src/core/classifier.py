@@ -384,38 +384,36 @@ class SignClassifier:
             temp_model, _, _ = open_clip.create_model_and_transforms(
                 arch,
                 pretrained=pretrained_target,
-                device=self.device,
+                device="cpu",
             )
-            temp_model.eval()
             tokenizer = open_clip.get_tokenizer(arch)
             text_tokens = tokenizer(prompts)
-
-            with torch.inference_mode():
-                for i in range(0, len(text_tokens), batch_size):
-                    chunk_tokens = text_tokens[i : i + batch_size].to(self.device)
-                    chunk_feats = temp_model.encode_text(chunk_tokens)
-                    chunk_feats = chunk_feats / chunk_feats.norm(dim=-1, keepdim=True)
-                    features_list.append(chunk_feats)
-
-            del temp_model
         else:
             clean_clip_name, clean_file_name = self._normalize_name(self.weights_path)
             local_clip_pt = classifiers_dir / clean_file_name
             target_clip = str(local_clip_pt) if local_clip_pt.is_file() else clean_clip_name
-            temp_model, _ = clip.load(target_clip, device=self.device)
-            temp_model.eval()
+            temp_model, _ = clip.load(target_clip, device="cpu")
             text_tokens = clip.tokenize(prompts)
 
-            with torch.inference_mode():
-                for i in range(0, len(text_tokens), batch_size):
-                    chunk_tokens = text_tokens[i : i + batch_size].to(self.device)
-                    chunk_feats = temp_model.encode_text(chunk_tokens)
-                    chunk_feats = chunk_feats / chunk_feats.norm(dim=-1, keepdim=True)
-                    features_list.append(chunk_feats)
+        if hasattr(temp_model, "visual"):
+            del temp_model.visual
+        gc.collect()
+        if torch.cuda.is_available():
+            try:
+                torch.cuda.empty_cache()
+            except Exception:
+                pass
+        temp_model = temp_model.to(self.device)
+        temp_model.eval()
 
-            del temp_model
+        with torch.inference_mode():
+            for i in range(0, len(text_tokens), batch_size):
+                chunk_tokens = text_tokens[i : i + batch_size].to(self.device)
+                chunk_feats = temp_model.encode_text(chunk_tokens)
+                chunk_feats = chunk_feats / chunk_feats.norm(dim=-1, keepdim=True)
+                features_list.append(chunk_feats)
 
-
+        del temp_model
         gc.collect()
         if torch.cuda.is_available():
             try:
