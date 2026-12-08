@@ -683,6 +683,7 @@ class FewShotSupportManager:
             known_embs_by_s3_key[f"{settings.MINIO_OUTPUT_BUCKET}/{norm_key}"] = item["embedding"]
 
         catalog_resolved_by_code: Dict[str, Tuple[List[Tuple[np.ndarray, str]], List[Tuple[np.ndarray, str]]]] = {}
+        pinned_canon_keys: set[str] = set()
         if catalog_shots_by_code:
             existing_catalog_keys = minio_client.list_bucket_keys(settings.MINIO_CATALOG_BUCKET)
             failed_s3_keys = set()
@@ -715,7 +716,9 @@ class FewShotSupportManager:
                             failed_s3_keys.add(canon_sk)
                     if emb_arr is None:
                         continue
-                    if cs["role"] == "ANCHOR" or cs["is_pinned"]:
+                    if cs.get("is_pinned") and canon_sk:
+                        pinned_canon_keys.add(canon_sk)
+                    if cs["role"] == "ANCHOR":
                         cat_anchors.append((emb_arr, sk))
                     else:
                         cat_medoids.append((emb_arr, sk))
@@ -782,11 +785,14 @@ class FewShotSupportManager:
                 continue
             _, c_idx = sign_code_to_class[sc]
             if cat_anchors:
-                baseline_anchors[c_idx] = [
+                valid_anchors = [
                     (emb_arr, sk)
                     for emb_arr, sk in cat_anchors
                     if authoritative_code_by_key.get(canonicalize_shot_key(sk), sc) == sc
                 ]
+                pinned_a = [x for x in valid_anchors if canonicalize_shot_key(x[1]) in pinned_canon_keys]
+                unpinned_a = [x for x in valid_anchors if canonicalize_shot_key(x[1]) not in pinned_canon_keys]
+                baseline_anchors[c_idx] = pinned_a + unpinned_a
             if cat_medoids:
                 existing_medoids = list(baseline_medoids.get(c_idx, []))
                 existing_keys = {canonicalize_shot_key(sk) for _, sk in existing_medoids}
@@ -795,7 +801,9 @@ class FewShotSupportManager:
                     if ck and ck not in existing_keys and authoritative_code_by_key.get(ck, sc) == sc:
                         existing_keys.add(ck)
                         existing_medoids.append((emb_arr, sk))
-                baseline_medoids[c_idx] = existing_medoids
+                pinned_m = [x for x in existing_medoids if canonicalize_shot_key(x[1]) in pinned_canon_keys]
+                unpinned_m = [x for x in existing_medoids if canonicalize_shot_key(x[1]) not in pinned_canon_keys]
+                baseline_medoids[c_idx] = pinned_m + unpinned_m
 
         matched_candidates = []
         for item in verified_cand_pool:
@@ -841,9 +849,18 @@ class FewShotSupportManager:
         prep_ms = round((time.perf_counter() - t0_prep) * 1000.0, 2)
 
         t0_build = time.perf_counter()
-        target_shots = shots_per_class or 16
-        target_anchors = num_anchors or 4
-        target_medoids = num_medoids or (target_shots - target_anchors)
+        support_cfg = self.get_support_config()
+        target_shots = shots_per_class if shots_per_class is not None else support_cfg["shots_per_class"]
+        target_anchors = num_anchors if num_anchors is not None else support_cfg["num_anchors"]
+        target_medoids = (
+            num_medoids
+            if num_medoids is not None
+            else (
+                max(0, target_shots - target_anchors)
+                if shots_per_class is not None or num_anchors is not None
+                else support_cfg["num_medoids"]
+            )
+        )
 
         final_support_keys: List[np.ndarray] = []
         final_support_labels: List[int] = []
@@ -878,24 +895,39 @@ class FewShotSupportManager:
             if not medoid_pool:
                 continue
 
+            pinned_medoids = [
+                (m_emb, m_s3_key)
+                for m_emb, m_s3_key in medoid_pool
+                if canonicalize_shot_key(m_s3_key) in pinned_canon_keys
+            ]
+            unpinned_medoids = [
+                (m_emb, m_s3_key)
+                for m_emb, m_s3_key in medoid_pool
+                if canonicalize_shot_key(m_s3_key) not in pinned_canon_keys
+            ]
+            locked_medoids = pinned_medoids[:target_medoids]
+            remaining_slots = target_medoids - len(locked_medoids)
+
             needs_reselect = (
                 c_idx in new_class_indices
                 or bool(cand_by_class.get(c_idx))
                 or bool(removed_from_class.get(c_idx))
                 or len(baseline_medoids.get(c_idx, [])) < target_medoids
             )
-            if not needs_reselect and len(medoid_pool) >= target_medoids:
-                chosen_medoids = medoid_pool[:target_medoids]
-            elif len(medoid_pool) <= target_medoids:
-                chosen_medoids = medoid_pool
+            if remaining_slots <= 0:
+                chosen_medoids = locked_medoids
+            elif not needs_reselect and len(unpinned_medoids) >= remaining_slots:
+                chosen_medoids = locked_medoids + unpinned_medoids[:remaining_slots]
+            elif len(unpinned_medoids) <= remaining_slots:
+                chosen_medoids = locked_medoids + unpinned_medoids
             else:
-                med_arr = np.array([m_emb for m_emb, _ in medoid_pool])
+                med_arr = np.array([m_emb for m_emb, _ in unpinned_medoids])
                 norm = np.linalg.norm(med_arr, axis=1, keepdims=True)
                 med_norm = med_arr / np.clip(norm, 1e-8, None)
                 rng = np.random.RandomState(42)
                 c0 = rng.choice(len(med_norm))
                 centers = [med_norm[c0].copy()]
-                for _ in range(1, target_medoids):
+                for _ in range(1, remaining_slots):
                     dists = cdist(med_norm, np.array(centers), metric="sqeuclidean")
                     min_dists = np.min(dists, axis=1)
                     tot = np.sum(min_dists)
@@ -904,16 +936,16 @@ class FewShotSupportManager:
                     centers.append(med_norm[next_idx].copy())
                 dists_all = cdist(med_norm, np.array(centers), metric="sqeuclidean")
                 chosen_indices = []
-                for m in range(target_medoids):
+                for m in range(remaining_slots):
                     best_idx = int(np.argmin(dists_all[:, m]))
                     if best_idx not in chosen_indices:
                         chosen_indices.append(best_idx)
                 for idx in range(len(med_norm)):
-                    if len(chosen_indices) >= target_medoids:
+                    if len(chosen_indices) >= remaining_slots:
                         break
                     if idx not in chosen_indices:
                         chosen_indices.append(idx)
-                chosen_medoids = [medoid_pool[i] for i in chosen_indices[:target_medoids]]
+                chosen_medoids = locked_medoids + [unpinned_medoids[i] for i in chosen_indices[:remaining_slots]]
 
             for m_emb, m_s3_key in chosen_medoids:
                 canon_m_key = canonicalize_shot_key(m_s3_key)

@@ -669,5 +669,123 @@ def test_ai_fs_12_backbone_routes(monkeypatch):
     assert deleted.json()["deleted_backbone_id"] == 2
 
 
+def test_ai_fs_13_pinned_medoids_are_never_replaced(tmp_path: Path, monkeypatch):
+    import src.core.few_shot_manager as fsm_module
+    from src.infrastructure.models import ModelClass, SupportShot
+
+    fake_base = tmp_path / "repo"
+    (fake_base / "working" / "data").mkdir(parents=True, exist_ok=True)
+    (fake_base / "working" / "embeddings").mkdir(parents=True, exist_ok=True)
+    (fake_base / "working" / "data" / "verified_signs_cache.json").write_text(
+        json.dumps(
+            {
+                f"cand-{i}": {
+                    "sign_code": "P.131a",
+                    "name_en": "No parking",
+                    "name_vi": "Cấm đỗ xe",
+                    "s3_key": f"stm-sign-crops/candidates/new-{i}.jpg",
+                }
+                for i in range(1, 6)
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    cfg = MagicMock()
+    cfg.classifier_prompt_template = "a photo of a {} traffic sign."
+    cfg.get.return_value = {}
+    manager = FewShotSupportManager(config=cfg)
+
+    monkeypatch.setattr(fsm_module, "sync_verified_candidates_from_backend", lambda: 5)
+    monkeypatch.setattr(
+        fsm_module,
+        "fetch_catalog_support_shots_from_backend",
+        lambda: {
+            "P.131a": [
+                {"s3_key": f"support_shots/P.131a/pinned_{i}.jpg", "role": "MEDOID", "is_pinned": True}
+                for i in range(1, 13)
+            ]
+        },
+    )
+    monkeypatch.setattr(fsm_module, "compute_embedding_from_s3_key", lambda sk: np.ones(8, dtype=np.float32))
+    monkeypatch.setattr(fsm_module.minio_client, "list_bucket_keys", lambda bucket: None)
+    monkeypatch.setattr(
+        fsm_module.evaluator,
+        "evaluate_and_persist",
+        lambda **kwargs: {"top1_accuracy": 71.0, "top5_accuracy": 86.0, "macro_f1": 0.70, "latency_ms": 0.01},
+    )
+    monkeypatch.setattr(fsm_module.evaluator, "get_metrics_for_model", lambda **kwargs: [])
+
+    v0 = np.array([1.0, 0, 0, 0, 0, 0, 0, 0], dtype=np.float32)
+    saved_objects = []
+
+    class FakeQuery:
+        def filter(self, *args, **kwargs):
+            return self
+
+        def order_by(self, *args, **kwargs):
+            return self
+
+        def first(self):
+            return SimpleNamespace(id=5, version_tag="classifier-v2.1")
+
+        def update(self, *args, **kwargs):
+            return 1
+
+    class FakeSession:
+        def __init__(self, engine):
+            self._next_id = 300
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def query(self, model):
+            return FakeQuery()
+
+        def execute(self, stmt):
+            sql = str(stmt)
+            res = MagicMock()
+            if "FROM model_versions" in sql:
+                res.all.return_value = [("classifier-v2.1",)]
+            elif "FROM model_classes" in sql and "text_embeddings" not in sql and "support_shots" not in sql:
+                res.fetchall.return_value = [(10, 0, "P.131a", "No parking")]
+            elif "FROM candidate_embeddings" in sql:
+                res.fetchall.return_value = [
+                    (f"cand-{i}", np.roll(v0, i % 8).tolist(), f"stm-sign-crops/candidates/new-{i}.jpg")
+                    for i in range(1, 6)
+                ]
+            elif "FROM support_shots" in sql:
+                res.fetchall.return_value = [(0, "ANCHOR", v0.tolist(), "support_shots/P.131a/anchor_1.jpg")]
+            elif "FROM text_embeddings" in sql:
+                res.fetchall.return_value = [(0, v0.tolist())]
+            else:
+                res.fetchall.return_value = []
+            return res
+
+        def add(self, obj):
+            if getattr(obj, "id", None) is None:
+                obj.id = self._next_id
+                self._next_id += 1
+            saved_objects.append(obj)
+
+        def flush(self):
+            return None
+
+        def commit(self):
+            return None
+
+    monkeypatch.setattr(fsm_module, "Session", FakeSession)
+    monkeypatch.setattr(fsm_module, "Path", lambda *args: fake_base / "src" / "core" / "few_shot_manager.py")
+
+    res = manager.rebuild_classifier_from_verified_candidates(version_tag="classifier-v2.5")
+    assert res["status"] == "SUCCESS"
+    medoid_keys = [o.s3_key for o in saved_objects if isinstance(o, SupportShot) and o.role == "MEDOID"]
+    assert medoid_keys == [f"support_shots/P.131a/pinned_{i}.jpg" for i in range(1, 13)]
+
+
+
 
 
