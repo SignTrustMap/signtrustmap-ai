@@ -29,6 +29,7 @@ from src.infrastructure.models import (
     CandidateEmbedding,
     ModelClass,
     ModelEvaluationMetric,
+    ModelVersion,
     SupportShot,
     TextEmbedding,
 )
@@ -59,7 +60,25 @@ DEFAULT_BASELINE_CACHE_PATH = DEFAULT_EVIDENCE_DIR / "al_baselines_cache.json"
 DEFAULT_REPORT_PATH = DEFAULT_EVIDENCE_DIR / "active_learning_benchmark_report.md"
 
 
-def load_candidate_pool(model_id: int = 2) -> List[Dict[str, Any]]:
+def get_active_classifier_model_id() -> int:
+    with Session(sync_engine) as session:
+        model_id = session.execute(
+            select(ModelVersion.id)
+            .where(
+                ModelVersion.model_type == "CLASSIFIER",
+                ModelVersion.is_active == True,
+            )
+            .order_by(ModelVersion.id.desc())
+            .limit(1)
+        ).scalar_one_or_none()
+    if model_id is None:
+        raise ValueError("No active CLASSIFIER model found in database")
+    return int(model_id)
+
+
+def load_candidate_pool(model_id: Optional[int] = None) -> List[Dict[str, Any]]:
+    if model_id is None:
+        model_id = get_active_classifier_model_id()
     cache_path = Path("working/data/verified_signs_cache.json")
     if not cache_path.exists():
         raise FileNotFoundError(f"Verified signs cache not found at {cache_path}")
@@ -99,9 +118,11 @@ def load_candidate_pool(model_id: int = 2) -> List[Dict[str, Any]]:
 
 
 def load_baseline_components(
-    model_id: int = 2,
+    model_id: Optional[int] = None,
     device: torch.device = torch.device("cpu"),
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    if model_id is None:
+        model_id = get_active_classifier_model_id()
     with Session(sync_engine) as session:
         supp_rows = session.execute(
             select(ModelClass.class_index, SupportShot.embedding)
@@ -276,7 +297,7 @@ def run_benchmark_simulation(
     rounds: int = 5,
     budget_per_round: int = 20,
     seeds: Optional[List[int]] = None,
-    model_id: int = 2,
+    model_id: Optional[int] = None,
     device_str: Optional[str] = None,
     baseline_cache_path: Optional[Path] = DEFAULT_BASELINE_CACHE_PATH,
     recompute_baselines: bool = False,
@@ -287,9 +308,11 @@ def run_benchmark_simulation(
 ) -> Dict[str, Any]:
     if seeds is None:
         seeds = [1, 10, 100, 1000, 10000]
+    if model_id is None:
+        model_id = get_active_classifier_model_id()
 
     device = torch.device(device_str if device_str else ("cuda:0" if torch.cuda.is_available() else "cpu"))
-    logger.info(f"Initializing Active Learning benchmark on device: {device}")
+    logger.info(f"Initializing Active Learning benchmark on device: {device} (model_id={model_id})")
 
     phases: List[Dict[str, Any]] = []
 
@@ -301,12 +324,22 @@ def run_benchmark_simulation(
     t_data_0 = time.perf_counter()
     evaluator = Evaluator(device=str(device))
     base_keys, base_labels, text_emb, anchors = load_baseline_components(model_id=model_id, device=device)
+    if base_keys.ndim != 2 or base_keys.shape[0] == 0:
+        raise ValueError(f"No support shots found for active model_id={model_id}")
+    if text_emb.ndim != 2 or text_emb.shape[0] == 0:
+        raise ValueError(f"No text embeddings found for active model_id={model_id}")
+
     full_stm_pool = load_candidate_pool(model_id=model_id)
     candidate_pool, stm_test_pool = split_stm_pool_and_test(
         full_stm_pool,
         test_ratio=test_ratio,
         split_seed=split_seed,
     )
+    if len(candidate_pool) == 0 or len(stm_test_pool) == 0:
+        raise ValueError(
+            f"Insufficient verified candidate samples for model_id={model_id}: "
+            f"unlabeled_pool={len(candidate_pool)}, stm_test={len(stm_test_pool)}"
+        )
 
     test_features = torch.tensor(
         np.array([item["embedding"] for item in stm_test_pool], dtype=np.float32),
@@ -838,7 +871,9 @@ def generate_benchmark_report(results: Dict[str, Any], output_path: Path) -> str
     return report_content
 
 
-def persist_summary_metrics(results: Dict[str, Any], model_id: int = 2) -> None:
+def persist_summary_metrics(results: Dict[str, Any], model_id: Optional[int] = None) -> None:
+    if model_id is None:
+        model_id = get_active_classifier_model_id()
     hybrid_r5 = results["strategies"]["Hybrid FDAL + R3-CEC"][-1]
     now = datetime.now(timezone.utc)
     metrics_to_save = [
@@ -916,7 +951,7 @@ class ALBenchmarkRunner:
         rounds: int = 5,
         budget_per_round: int = 20,
         seeds: Optional[List[int]] = None,
-        model_id: int = 2,
+        model_id: Optional[int] = None,
         recompute_baselines: bool = False,
         test_ratio: float = 0.3,
         split_seed: int = 1,
@@ -976,7 +1011,7 @@ class ALBenchmarkRunner:
         rounds: int,
         budget_per_round: int,
         seeds: List[int],
-        model_id: int,
+        model_id: Optional[int],
         recompute_baselines: bool,
         test_ratio: float,
         split_seed: int,

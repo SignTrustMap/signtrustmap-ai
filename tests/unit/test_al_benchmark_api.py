@@ -26,6 +26,15 @@ def test_al_benchmark_get_and_post_cached():
         assert post_data["status"] == "COMPLETED"
         assert len(post_data["strategies"]) == 7
 
+        res_post_mismatch = client.post(
+            "/api/v1/active-learning/benchmark",
+            json={"force": False, "split_seed": 999, "rounds": 7},
+        )
+        assert res_post_mismatch.status_code == 200
+        mismatch_data = res_post_mismatch.json()
+        assert mismatch_data["source"] == "cached"
+        assert mismatch_data["status"] == "COMPLETED"
+
 
 def test_al_benchmark_force_live_progress_sse_and_conflict(tmp_path: Path):
     def fake_sim(**kwargs):

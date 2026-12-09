@@ -119,14 +119,19 @@ async def get_latest_al_benchmark():
 async def run_or_load_al_benchmark(request: ALBenchmarkRunRequest):
     if not request.force:
         latest = al_benchmark_runner.get_latest_results()
-        if latest is not None and al_benchmark_runner.configs_match(
-            latest,
-            rounds=request.rounds,
-            budget_per_round=request.budget_per_round,
-            seeds=request.seeds,
-            test_ratio=request.test_ratio,
-            split_seed=request.split_seed,
-        ):
+        if latest is not None:
+            if not al_benchmark_runner.configs_match(
+                latest,
+                rounds=request.rounds,
+                budget_per_round=request.budget_per_round,
+                seeds=request.seeds,
+                test_ratio=request.test_ratio,
+                split_seed=request.split_seed,
+            ):
+                logger.warning(
+                    "Requested AL benchmark config differs from cached results, "
+                    "returning cached results because force=False"
+                )
             return ALBenchmarkResponse(
                 status="COMPLETED",
                 source="cached",
