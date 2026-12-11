@@ -16,7 +16,7 @@ import torch
 from src.core.config import settings
 from src.infrastructure.db import sync_engine
 from src.infrastructure.minio_client import minio_client
-from src.infrastructure.models import CandidateEmbedding
+from src.infrastructure.models import CandidateEmbedding, ModelClass, ModelVersion, SupportShot
 
 
 def _normalize_s3_key(url_or_key: Optional[str]) -> Optional[str]:
@@ -237,3 +237,93 @@ def fetch_catalog_support_shots_from_backend(
 
     logger.info(f"Fetched catalog support shots for {len(grouped)} sign classes from backend")
     return grouped
+
+
+def sync_classifier_support_shots_to_backend(
+    version_id: Optional[int] = None,
+    replace_unpinned: bool = True,
+    timeout: int = 20,
+) -> Dict[str, Any]:
+    """Pushes active or specified classifier version support shots back to NestJS catalog."""
+    base_url = (settings.BACKEND_API_URL or "").strip().rstrip("/")
+    if not base_url:
+        logger.warning("Skipping backend support-shots sync: BACKEND_API_URL is not configured")
+        return {"synced": False, "reason": "BACKEND_API_URL_not_configured"}
+
+    with Session(sync_engine) as session:
+        if version_id is not None:
+            target_version = (
+                session.query(ModelVersion)
+                .filter(ModelVersion.id == version_id, ModelVersion.model_type == "CLASSIFIER")
+                .first()
+            )
+        else:
+            target_version = (
+                session.query(ModelVersion)
+                .filter(ModelVersion.model_type == "CLASSIFIER", ModelVersion.is_active == True)
+                .order_by(ModelVersion.id.desc())
+                .first()
+            )
+
+        if not target_version:
+            logger.warning(f"Skipping backend support-shots sync: classifier version #{version_id} not found")
+            return {"synced": False, "reason": "classifier_version_not_found"}
+
+        resolved_version_id = int(target_version.id)
+        resolved_version_tag = str(target_version.version_tag)
+
+        rows = session.execute(
+            select(ModelClass.sign_code, SupportShot.role, SupportShot.s3_key)
+            .join(ModelClass, SupportShot.class_id == ModelClass.id)
+            .where(SupportShot.model_id == resolved_version_id)
+            .order_by(ModelClass.class_index.asc(), SupportShot.id.asc())
+        ).fetchall()
+
+    grouped: Dict[str, List[Dict[str, str]]] = {}
+    for sign_code, role, s3_key in rows:
+        if not sign_code or not s3_key:
+            continue
+        clean_code = str(sign_code).strip()
+        if not clean_code:
+            continue
+        norm_role = "ANCHOR" if str(role or "").upper() == "ANCHOR" else "MEDOID"
+        public_url = minio_client.build_public_url(s3_key)
+        grouped.setdefault(clean_code, []).append({
+            "imageUrl": public_url,
+            "role": norm_role,
+        })
+
+    payload = {
+        "versionId": resolved_version_id,
+        "versionTag": resolved_version_tag,
+        "replaceUnpinned": bool(replace_unpinned),
+        "classes": [
+            {"signCode": code, "shots": shots}
+            for code, shots in grouped.items()
+        ],
+    }
+
+    url = f"{base_url}/api/v1/catalog/internal/support-shots/sync"
+    headers = {"x-internal-token": settings.INTERNAL_API_TOKEN}
+
+    try:
+        resp = requests.post(url, headers=headers, json=payload, timeout=timeout)
+        if resp.status_code not in (200, 201):
+            logger.warning(
+                f"Backend support-shots sync returned HTTP {resp.status_code} for {resolved_version_tag}#{resolved_version_id}: {resp.text[:300]}"
+            )
+            return {
+                "synced": False,
+                "status_code": resp.status_code,
+                "reason": resp.text[:300],
+            }
+        data = resp.json()
+        logger.info(
+            f"Synced {len(grouped)} classes from {resolved_version_tag}#{resolved_version_id} to backend "
+            f"(inserted={data.get('insertedCount', 0)}, updated={data.get('updatedCount', 0)}, "
+            f"deleted={data.get('deletedUnpinnedCount', 0)}, skipped={len(data.get('skippedCodes', []))})"
+        )
+        return {"synced": True, **data}
+    except Exception as e:
+        logger.warning(f"Failed to sync support shots to backend ({url}): {e}")
+        return {"synced": False, "reason": str(e)}

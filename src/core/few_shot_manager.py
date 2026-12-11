@@ -17,6 +17,7 @@ import torch
 from src.core.backend_sync import (
     compute_embedding_from_s3_key,
     fetch_catalog_support_shots_from_backend,
+    sync_classifier_support_shots_to_backend,
     sync_verified_candidates_from_backend,
 )
 from src.core.class_manager import class_manager
@@ -883,6 +884,7 @@ class FewShotSupportManager:
         for c_idx in sorted(class_index_to_id.keys()):
             c_code = idx_to_sign_code.get(c_idx)
             anchors = baseline_anchors.get(c_idx, [])[:target_anchors]
+            selected_anchors = 0
             for a_emb, a_s3_key in anchors:
                 canon_a_key = canonicalize_shot_key(a_s3_key)
                 if canon_a_key:
@@ -892,6 +894,13 @@ class FewShotSupportManager:
                 final_support_keys.append(a_emb)
                 final_support_labels.append(c_idx)
                 final_shots_metadata.append((c_idx, "ANCHOR", a_s3_key, a_emb.tolist()))
+                selected_anchors += 1
+
+            cat_medoid_count = len(catalog_resolved_by_code.get(c_code, ([], []))[1]) if c_code else 0
+            effective_target_medoids = min(
+                max(0, target_shots - selected_anchors),
+                max(target_medoids, cat_medoid_count),
+            )
 
             medoid_pool: List[Tuple[np.ndarray, str]] = []
             seen_medoid_keys = set()
@@ -918,14 +927,14 @@ class FewShotSupportManager:
                 for m_emb, m_s3_key in medoid_pool
                 if canonicalize_shot_key(m_s3_key) not in pinned_canon_keys
             ]
-            locked_medoids = pinned_medoids[:target_medoids]
-            remaining_slots = target_medoids - len(locked_medoids)
+            locked_medoids = pinned_medoids[:effective_target_medoids]
+            remaining_slots = effective_target_medoids - len(locked_medoids)
 
             needs_reselect = (
                 c_idx in new_class_indices
                 or bool(cand_by_class.get(c_idx))
                 or bool(removed_from_class.get(c_idx))
-                or len(baseline_medoids.get(c_idx, [])) < target_medoids
+                or len(baseline_medoids.get(c_idx, [])) < effective_target_medoids
             )
             if remaining_slots <= 0:
                 chosen_medoids = locked_medoids
@@ -1443,6 +1452,7 @@ class FewShotSupportManager:
             logger.warning(f"Could not persist visual anchors snapshot: {e}")
 
         batch_run_id = f"run_{version_tag}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+        backend_sync = sync_classifier_support_shots_to_backend(version_id=version_id, replace_unpinned=True)
         logger.info(f"Classifier version #{version_id} ({version_tag}) successfully deployed to RAM and activated.")
         return {
             "status": "SUCCESS",
@@ -1452,6 +1462,7 @@ class FewShotSupportManager:
             "is_active": True,
             "deployed_at": datetime.now(timezone.utc).isoformat(),
             "batch_run_id": batch_run_id,
+            "backend_sync": backend_sync,
         }
 
     def rollback_classifier_version(self) -> Dict[str, Any]:

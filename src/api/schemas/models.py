@@ -330,6 +330,7 @@ class ModelDeployResponse(BaseModel):
     is_active: bool = Field(..., description="New active status flag (True)", examples=[True])
     deployed_at: str = Field(..., description="ISO 8601 deployment timestamp", examples=["2026-11-15T14:35:00Z"])
     batch_run_id: str = Field(..., description="Deployment tracking batch UUID", examples=["deploy-20261115-3"])
+    backend_sync: Optional[dict] = Field(None, description="Result of syncing active support shots back to catalog backend")
 
 
 class ModelRollbackResponse(BaseModel):

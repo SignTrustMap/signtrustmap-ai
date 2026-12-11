@@ -18,6 +18,7 @@ from src.api.schemas.models import (
     ModelSwitchResponse,
     ModelVersionItem,
 )
+from src.core.backend_sync import sync_classifier_support_shots_to_backend
 from src.core.evaluator import evaluator
 from src.core.few_shot_manager import classify_shot_source, few_shot_manager
 from src.infrastructure.db import get_async_db
@@ -162,6 +163,22 @@ async def get_active_classifier_support_shots(
         "total_shots": len(shots),
         "shots": shots,
     }
+
+
+@router.post("/active/support-shots/sync-backend")
+async def sync_active_classifier_support_shots_to_backend(
+    replace_unpinned: bool = Query(
+        False,
+        description="False: only backfill missing shots; True: sync unpinned shots with active classifier",
+    ),
+):
+    res = sync_classifier_support_shots_to_backend(replace_unpinned=replace_unpinned)
+    if not res.get("synced"):
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Failed to sync active support shots to backend: {res.get('reason', 'unknown error')}",
+        )
+    return res
 
 
 @router.get("/versions/{version_id}/support-diff", response_model=ClassifierSupportDiffResponse)

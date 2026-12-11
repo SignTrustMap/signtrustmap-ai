@@ -786,6 +786,287 @@ def test_ai_fs_13_pinned_medoids_are_never_replaced(tmp_path: Path, monkeypatch)
     assert medoid_keys == [f"support_shots/P.131a/pinned_{i}.jpg" for i in range(1, 13)]
 
 
+def test_ai_fs_14_rebuild_keeps_16_catalog_medoids_when_zero_anchors(tmp_path: Path, monkeypatch):
+    import src.core.few_shot_manager as fsm_module
+    from src.infrastructure.models import ModelClass, SupportShot
+
+    fake_base = tmp_path / "repo"
+    (fake_base / "working" / "data").mkdir(parents=True, exist_ok=True)
+    (fake_base / "working" / "embeddings").mkdir(parents=True, exist_ok=True)
+    (fake_base / "working" / "data" / "verified_signs_cache.json").write_text("{}", encoding="utf-8")
+
+    cfg = MagicMock()
+    cfg.classifier_prompt_template = "a photo of a {} traffic sign."
+    cfg.get.return_value = {}
+    manager = FewShotSupportManager(config=cfg)
+
+    monkeypatch.setattr(fsm_module, "sync_verified_candidates_from_backend", lambda: {"synced": True})
+    monkeypatch.setattr(
+        fsm_module,
+        "fetch_catalog_support_shots_from_backend",
+        lambda: {
+            "W.241": [
+                {
+                    "s3_key": f"stm-sign-crops/catalog/support-shots/W.241-{i}.jpg",
+                    "role": "MEDOID",
+                    "is_pinned": False,
+                    "name_en": "Traffic Congestion",
+                    "name_vi": "Ùn tắc giao thông",
+                }
+                for i in range(1, 17)
+            ]
+        },
+    )
+    monkeypatch.setattr(
+        fsm_module,
+        "compute_embedding_from_s3_key",
+        lambda sk: np.eye(8, dtype=np.float32)[hash(sk) % 8],
+    )
+    monkeypatch.setattr(fsm_module.minio_client, "list_bucket_keys", lambda bucket: None)
+    monkeypatch.setattr(
+        fsm_module.evaluator,
+        "evaluate_and_persist",
+        lambda **kwargs: {"top1_accuracy": 71.0, "top5_accuracy": 86.0, "macro_f1": 0.70, "latency_ms": 0.01},
+    )
+    monkeypatch.setattr(fsm_module.evaluator, "get_metrics_for_model", lambda **kwargs: [])
+
+    class FakeClassifier:
+        def _encode_prompts(self, prompts):
+            return torch.ones((len(prompts), 8), dtype=torch.float32)
+
+    import src.core.model_manager as mm_module
+
+    monkeypatch.setattr(mm_module.model_manager, "get_classifier", lambda: FakeClassifier())
+
+    v0 = np.array([1.0, 0, 0, 0, 0, 0, 0, 0], dtype=np.float32)
+    saved_objects = []
+
+    class FakeQuery:
+        def filter(self, *args, **kwargs):
+            return self
+
+        def order_by(self, *args, **kwargs):
+            return self
+
+        def first(self):
+            return SimpleNamespace(id=5, version_tag="classifier-v2.1")
+
+        def update(self, *args, **kwargs):
+            return 1
+
+    class FakeSession:
+        def __init__(self, engine):
+            self._next_id = 400
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def query(self, model):
+            return FakeQuery()
+
+        def execute(self, stmt):
+            sql = str(stmt)
+            res = MagicMock()
+            if "FROM model_versions" in sql:
+                res.all.return_value = [("classifier-v2.1",)]
+            elif "FROM model_classes" in sql and "text_embeddings" not in sql and "support_shots" not in sql:
+                res.fetchall.return_value = [(10, 0, "P.102", "No entry")]
+            elif "FROM candidate_embeddings" in sql:
+                res.fetchall.return_value = []
+            elif "FROM support_shots" in sql:
+                res.fetchall.return_value = [(0, "ANCHOR", v0.tolist(), "support_shots/P.102/sample_01.jpg")]
+            elif "FROM text_embeddings" in sql:
+                res.fetchall.return_value = [(0, v0.tolist())]
+            else:
+                res.fetchall.return_value = []
+            return res
+
+        def add(self, obj):
+            if getattr(obj, "id", None) is None:
+                obj.id = self._next_id
+                self._next_id += 1
+            saved_objects.append(obj)
+
+        def flush(self):
+            return None
+
+        def commit(self):
+            return None
+
+    monkeypatch.setattr(fsm_module, "Session", FakeSession)
+    monkeypatch.setattr(fsm_module, "Path", lambda *args: fake_base / "src" / "core" / "few_shot_manager.py")
+
+    res = manager.rebuild_classifier_from_verified_candidates(version_tag="classifier-v2.6")
+    assert res["status"] == "SUCCESS"
+    saved_classes = {o.id: o.sign_code for o in saved_objects if isinstance(o, ModelClass)}
+    w241_shots = [
+        o for o in saved_objects if isinstance(o, SupportShot) and saved_classes[o.class_id] == "W.241"
+    ]
+    assert len(w241_shots) == 16
+
+
+def test_ai_fs_15_sync_support_shots_to_backend_and_deploy_hook(tmp_path: Path, monkeypatch):
+    import src.core.backend_sync as bs_module
+    import src.core.few_shot_manager as fsm_module
+    import src.core.model_manager as mm_module
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from src.api.v1.routes.classifier import router as classifier_router
+
+    captured_calls: List[Dict[str, Any]] = []
+
+    class FakeResp:
+        def __init__(self, status_code: int, payload: Dict[str, Any]):
+            self.status_code = status_code
+            self._payload = payload
+            self.text = json.dumps(payload)
+
+        def json(self):
+            return self._payload
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        captured_calls.append({"url": url, "headers": headers, "json": json, "timeout": timeout})
+        return FakeResp(201, {"syncedClasses": len(json["classes"]), "insertedCount": 2})
+
+    monkeypatch.setattr(bs_module.settings, "BACKEND_API_URL", "https://api.example.test")
+    monkeypatch.setattr(bs_module.settings, "INTERNAL_API_TOKEN", "sec-tok")
+    monkeypatch.setattr(bs_module.requests, "post", fake_post)
+    monkeypatch.setattr(
+        bs_module.minio_client,
+        "build_public_url",
+        lambda sk: f"https://s3.example.test/{sk.lstrip('/')}",
+    )
+
+    class FakeQuery:
+        def filter(self, *args, **kwargs):
+            return self
+
+        def order_by(self, *args, **kwargs):
+            return self
+
+        def first(self):
+            return SimpleNamespace(id=42, version_tag="classifier-v2.2")
+
+    class FakeSession:
+        def __init__(self, engine):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def query(self, model):
+            return FakeQuery()
+
+        def execute(self, stmt):
+            res = MagicMock()
+            res.fetchall.return_value = [
+                ("P.102", "ANCHOR", "support_shots/P.102/sample_01.jpg"),
+                ("P.102", "MEDOID", "stm-sign-crops/candidates/c1.jpg"),
+            ]
+            return res
+
+    monkeypatch.setattr(bs_module, "Session", FakeSession)
+
+    out = bs_module.sync_classifier_support_shots_to_backend(replace_unpinned=False)
+    assert out["synced"] is True
+    assert out["insertedCount"] == 2
+    assert captured_calls[0]["url"] == "https://api.example.test/api/v1/catalog/internal/support-shots/sync"
+    assert captured_calls[0]["headers"] == {"x-internal-token": "sec-tok"}
+    assert captured_calls[0]["json"]["replaceUnpinned"] is False
+    assert captured_calls[0]["json"]["classes"][0]["shots"] == [
+        {"imageUrl": "https://s3.example.test/support_shots/P.102/sample_01.jpg", "role": "ANCHOR"},
+        {"imageUrl": "https://s3.example.test/stm-sign-crops/candidates/c1.jpg", "role": "MEDOID"},
+    ]
+
+    monkeypatch.setattr(
+        bs_module.requests,
+        "post",
+        lambda *args, **kwargs: FakeResp(500, {"message": "boom"}),
+    )
+    err_out = bs_module.sync_classifier_support_shots_to_backend(replace_unpinned=True)
+    assert err_out["synced"] is False
+    assert err_out["status_code"] == 500
+
+    manager = FewShotSupportManager(config=MagicMock())
+    monkeypatch.setattr(
+        manager,
+        "load_timo_weights_for_version",
+        lambda vid: (torch.zeros((8, 2)), torch.zeros(2), "classifier-v2.2"),
+    )
+
+    class DeployQuery:
+        def filter(self, *args, **kwargs):
+            return self
+
+        def first(self):
+            return SimpleNamespace(id=42, version_tag="classifier-v2.2", is_active=False)
+
+        def update(self, *args, **kwargs):
+            return 1
+
+    class DeploySession:
+        def __init__(self, engine):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def query(self, model):
+            return DeployQuery()
+
+        def commit(self):
+            return None
+
+    monkeypatch.setattr(fsm_module, "Session", DeploySession)
+    monkeypatch.setattr(fsm_module.class_manager, "load_classes", lambda: None)
+    monkeypatch.setattr(mm_module.model_manager, "get_classifier", lambda: None)
+    deploy_sync_calls = []
+    monkeypatch.setattr(
+        fsm_module,
+        "sync_classifier_support_shots_to_backend",
+        lambda **kwargs: deploy_sync_calls.append(kwargs) or {"synced": True, "insertedCount": 5},
+    )
+    fake_base = tmp_path / "deploy_repo"
+    (fake_base / "src" / "core").mkdir(parents=True)
+    monkeypatch.setattr(fsm_module, "Path", lambda *args: fake_base / "src" / "core" / "few_shot_manager.py")
+
+    deploy_res = manager.deploy_classifier_version(42)
+    assert deploy_res["backend_sync"] == {"synced": True, "insertedCount": 5}
+    assert deploy_sync_calls == [{"version_id": 42, "replace_unpinned": True}]
+
+    app = FastAPI()
+    app.include_router(classifier_router, prefix="/api/v1/classifier")
+    client = TestClient(app)
+
+    import src.api.v1.routes.classifier as clf_route_mod
+
+    monkeypatch.setattr(
+        clf_route_mod,
+        "sync_classifier_support_shots_to_backend",
+        lambda replace_unpinned=False: {"synced": True, "replaceUnpinned": replace_unpinned, "insertedCount": 10},
+    )
+    route_res = client.post("/api/v1/classifier/active/support-shots/sync-backend?replace_unpinned=false")
+    assert route_res.status_code == 200
+    assert route_res.json()["insertedCount"] == 10
+
+    monkeypatch.setattr(
+        clf_route_mod,
+        "sync_classifier_support_shots_to_backend",
+        lambda replace_unpinned=False: {"synced": False, "reason": "upstream_down"},
+    )
+    err_route = client.post("/api/v1/classifier/active/support-shots/sync-backend")
+    assert err_route.status_code == 502
+
+
 
 
 
