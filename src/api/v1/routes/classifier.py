@@ -37,13 +37,21 @@ async def rebuild_classifier_endpoint(request: ClassifierRebuildRequest):
             note=request.note,
             alpha=request.alpha,
             beta=request.beta,
+            min_shots_per_class=request.min_shots_per_class,
             shots_per_class=request.shots_per_class,
             num_anchors=request.num_anchors,
             num_medoids=request.num_medoids,
             min_sharpness=request.min_sharpness,
+            force=bool(request.force),
             sample_limit=request.sample_limit,
         )
         return ClassifierRebuildResponse(**result)
+    except ValueError as e:
+        logger.warning(f"Invalid classifier rebuild parameters: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(e),
+        )
     except Exception as e:
         logger.error(f"Classifier rebuild failed: {e}")
         raise HTTPException(

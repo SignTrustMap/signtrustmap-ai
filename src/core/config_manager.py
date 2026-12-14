@@ -78,6 +78,7 @@ class ConfigManager:
                 "beta": 0.8,
             },
             "few_shot_support": {
+                "min_shots_per_class": 8,
                 "shots_per_class": 16,
                 "num_anchors": 4,
                 "num_medoids": 12,

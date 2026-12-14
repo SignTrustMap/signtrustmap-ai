@@ -273,7 +273,10 @@ def test_ai_fs_08_rebuild_expands_new_classes_with_ai_prompt(
     monkeypatch.setattr(fsm_module, "Session", FakeSession)
     monkeypatch.setattr(fsm_module, "Path", lambda *args: fake_base / "src" / "core" / "few_shot_manager.py")
 
-    res = manager.rebuild_classifier_from_verified_candidates(version_tag="classifier-v2.2")
+    res = manager.rebuild_classifier_from_verified_candidates(
+        version_tag="classifier-v2.2",
+        min_shots_per_class=1,
+    )
     assert res["status"] == "SUCCESS"
 
     saved_classes = [o for o in saved_objects if isinstance(o, ModelClass)]
@@ -452,7 +455,10 @@ def test_ai_fs_10_rebuild_deduplicates_cross_class_and_preserves_stable_medoids(
     monkeypatch.setattr(fsm_module, "Session", FakeSession)
     monkeypatch.setattr(fsm_module, "Path", lambda *args: fake_base / "src" / "core" / "few_shot_manager.py")
 
-    res = manager.rebuild_classifier_from_verified_candidates(version_tag="classifier-v2.12")
+    res = manager.rebuild_classifier_from_verified_candidates(
+        version_tag="classifier-v2.12",
+        min_shots_per_class=1,
+    )
     assert res["status"] == "SUCCESS"
 
     saved_classes = {o.id: o.sign_code for o in saved_objects if isinstance(o, ModelClass)}
@@ -1065,6 +1071,158 @@ def test_ai_fs_15_sync_support_shots_to_backend_and_deploy_hook(tmp_path: Path, 
     )
     err_route = client.post("/api/v1/classifier/active/support-shots/sync-backend")
     assert err_route.status_code == 502
+
+
+def test_ai_fs_19_min_shots_per_class_gates_new_classes_and_validates_bounds(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from src.api.v1.routes.config import router as config_router
+
+    manager = FewShotSupportManager()
+    manager.config = SimpleNamespace(
+        classifier_prompt_template="a photo of a {} traffic sign.",
+        get=lambda key, default=None: default,
+    )
+    assert manager.get_support_config()["min_shots_per_class"] == 8
+
+    with pytest.raises(ValueError, match="cannot exceed shots_per_class"):
+        manager.rebuild_classifier_from_verified_candidates(
+            version_tag="classifier-v-bad",
+            min_shots_per_class=17,
+            shots_per_class=16,
+        )
+
+    fake_base = tmp_path / "repo"
+    (fake_base / "working" / "data").mkdir(parents=True)
+    (fake_base / "working" / "embeddings").mkdir(parents=True)
+    (fake_base / "configs").mkdir(parents=True)
+    (fake_base / "configs" / "vietnam_traffic_sign_catalog.json").write_text("[]", encoding="utf-8")
+
+    verified_cache = {}
+    cand_rows = []
+    v0 = np.zeros(8, dtype=np.float32)
+    v0[0] = 1.0
+    v1 = np.zeros(8, dtype=np.float32)
+    v1[1] = 1.0
+
+    for i in range(7):
+        cid = f"low-{i}"
+        sk = f"candidates/low_{i}.jpg"
+        verified_cache[cid] = {"sign_code": "W.LOW", "name_en": "Low", "name_vi": "Thap", "s3_key": sk}
+        cand_rows.append((cid, v1.tolist(), sk))
+    for i in range(8):
+        cid = f"ok-{i}"
+        sk = f"candidates/ok_{i}.jpg"
+        verified_cache[cid] = {"sign_code": "W.OK", "name_en": "Ok", "name_vi": "Du", "s3_key": sk}
+        cand_rows.append((cid, v1.tolist(), sk))
+
+    (fake_base / "working" / "data" / "verified_signs_cache.json").write_text(
+        json.dumps(verified_cache),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(fsm_module, "sync_verified_candidates_from_backend", lambda: {"synced": True})
+    monkeypatch.setattr(fsm_module, "fetch_catalog_support_shots_from_backend", lambda: {})
+    monkeypatch.setattr(fsm_module.minio_client, "list_bucket_keys", lambda bucket: None)
+    monkeypatch.setattr(
+        fsm_module.evaluator,
+        "evaluate_and_persist",
+        lambda **kwargs: {"top1_accuracy": 90.0, "top5_accuracy": 99.0, "macro_f1": 0.9, "latency_ms": 1.0},
+    )
+    monkeypatch.setattr(fsm_module.evaluator, "get_metrics_for_model", lambda **kwargs: [])
+
+    class FakeClassifier:
+        def _encode_prompts(self, prompts: List[str]) -> torch.Tensor:
+            return torch.ones((len(prompts), 8), dtype=torch.float32)
+
+    monkeypatch.setattr(mm_module.model_manager, "get_classifier", lambda: FakeClassifier())
+
+    saved_objects: List[Any] = []
+
+    class FakeQuery:
+        def __init__(self, result):
+            self._result = result
+
+        def filter(self, *args, **kwargs):
+            return self
+
+        def order_by(self, *args, **kwargs):
+            return self
+
+        def first(self):
+            return self._result
+
+        def update(self, *args, **kwargs):
+            return 1
+
+    class FakeSession:
+        def __init__(self, engine):
+            self._next_id = 100
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def query(self, model):
+            return FakeQuery(SimpleNamespace(id=2, version_tag="mobileclip_s2"))
+
+        def execute(self, stmt):
+            sql_text = str(stmt)
+            res = MagicMock()
+            if "FROM model_versions" in sql_text:
+                res.all.return_value = [("mobileclip_s2",)]
+            elif "FROM model_classes" in sql_text and "text_embeddings" not in sql_text and "support_shots" not in sql_text:
+                res.fetchall.return_value = [(10, 0, "P.102", "No entry")]
+            elif "FROM candidate_embeddings" in sql_text:
+                res.fetchall.return_value = cand_rows
+            elif "FROM support_shots" in sql_text:
+                res.fetchall.return_value = [(0, "ANCHOR", v0.tolist(), "baseline/p102.jpg")]
+            elif "FROM text_embeddings" in sql_text:
+                res.fetchall.return_value = [(0, v0.tolist())]
+            else:
+                res.fetchall.return_value = []
+            return res
+
+        def add(self, obj):
+            if getattr(obj, "id", None) is None:
+                obj.id = self._next_id
+                self._next_id += 1
+            saved_objects.append(obj)
+
+        def flush(self):
+            return None
+
+        def commit(self):
+            return None
+
+    monkeypatch.setattr(fsm_module, "Session", FakeSession)
+    monkeypatch.setattr(fsm_module, "Path", lambda *args: fake_base / "src" / "core" / "few_shot_manager.py")
+
+    res = manager.rebuild_classifier_from_verified_candidates(version_tag="classifier-v2.20")
+    assert res["status"] == "SUCCESS"
+    saved_codes = [o.sign_code for o in saved_objects if isinstance(o, ModelClass)]
+    assert saved_codes == ["P.102", "W.OK"]
+
+    saved_objects.clear()
+    res_forced = manager.rebuild_classifier_from_verified_candidates(
+        version_tag="classifier-v2.21",
+        force=True,
+    )
+    assert res_forced["status"] == "SUCCESS"
+    forced_codes = [o.sign_code for o in saved_objects if isinstance(o, ModelClass)]
+    assert forced_codes == ["P.102", "W.LOW", "W.OK"]
+
+    app = FastAPI()
+    app.include_router(config_router, prefix="/api/v1/config")
+    client = TestClient(app)
+    bad_cfg = client.patch("/api/v1/config/few_shot_support", json={"min_shots_per_class": 20})
+    assert bad_cfg.status_code == 400
+
 
 
 

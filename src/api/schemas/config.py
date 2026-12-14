@@ -18,6 +18,7 @@ class TimoConfigUpdate(BaseModel):
 
 
 class FewShotSupportConfigUpdate(BaseModel):
+    min_shots_per_class: Optional[int] = Field(None, ge=1, description="Minimum support shots per class")
     shots_per_class: Optional[int] = Field(None, ge=1, description="Maximum support shots per class")
     num_anchors: Optional[int] = Field(None, ge=0, description="Number of anchor samples")
     num_medoids: Optional[int] = Field(None, ge=0, description="Number of medoid samples")

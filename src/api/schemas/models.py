@@ -169,6 +169,7 @@ class ClassifierRebuildRequest(BaseModel):
     note: Optional[str] = Field(None, description="Audit note describing the update trigger")
     alpha: Optional[float] = Field(250.0, description="TIMO alpha fusion factor")
     beta: Optional[float] = Field(0.8, description="TIMO beta text factor")
+    min_shots_per_class: Optional[int] = Field(None, ge=1, description="Minimum support shots per class")
     shots_per_class: Optional[int] = Field(16, description="Total support shots per class")
     num_anchors: Optional[int] = Field(4, description="Target anchor count per class")
     num_medoids: Optional[int] = Field(12, description="Target medoid count per class")

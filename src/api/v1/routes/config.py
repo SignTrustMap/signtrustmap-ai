@@ -43,6 +43,15 @@ def normalize_and_validate_group(group_name: str, payload: Optional[Any] = None)
     schema_cls = GROUP_SCHEMA_MAP[norm_group]
     validated = schema_cls(**payload)
     clean_updates = {k: v for k, v in validated.model_dump(exclude_unset=True).items() if v is not None}
+    if norm_group == "few_shot_support" and clean_updates:
+        current_group = config_manager.get_group("few_shot_support") or {}
+        eff_min = int(clean_updates.get("min_shots_per_class", current_group.get("min_shots_per_class", 8)))
+        eff_max = int(clean_updates.get("shots_per_class", current_group.get("shots_per_class", 16)))
+        if eff_min > eff_max:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"min_shots_per_class ({eff_min}) cannot exceed shots_per_class ({eff_max}).",
+            )
     return norm_group, clean_updates
 
 

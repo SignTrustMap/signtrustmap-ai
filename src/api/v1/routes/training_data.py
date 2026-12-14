@@ -255,6 +255,7 @@ async def get_training_data_status(db: AsyncSession = Depends(get_async_db)):
     current_cls_hyperparams = {
         "alpha": float(timo_cfg.get("alpha", 250.0)),
         "beta": float(timo_cfg.get("beta", 0.8)),
+        "min_shots_per_class": int(supp_cfg.get("min_shots_per_class", 8)),
         "shots_per_class": int(supp_cfg.get("shots_per_class", 16)),
         "num_anchors": int(supp_cfg.get("num_anchors", 4)),
         "num_medoids": int(supp_cfg.get("num_medoids", 12)),

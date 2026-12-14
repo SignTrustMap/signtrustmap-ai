@@ -110,6 +110,7 @@ class FewShotSupportManager:
     def get_support_config(self) -> Dict[str, Any]:
         cfg = self.config.get("few_shot_support", {})
         return {
+            "min_shots_per_class": int(cfg.get("min_shots_per_class", 8)),
             "shots_per_class": int(cfg.get("shots_per_class", 16)),
             "num_anchors": int(cfg.get("num_anchors", 4)),
             "num_medoids": int(cfg.get("num_medoids", 12)),
@@ -576,14 +577,23 @@ class FewShotSupportManager:
         note: Optional[str] = None,
         alpha: Optional[float] = None,
         beta: Optional[float] = None,
+        min_shots_per_class: Optional[int] = None,
         shots_per_class: Optional[int] = None,
         num_anchors: Optional[int] = None,
         num_medoids: Optional[int] = None,
         min_sharpness: Optional[float] = None,
+        force: bool = False,
         sample_limit: Optional[int] = None,
         base_model_id: Optional[int] = None,
     ) -> Dict[str, Any]:
         t0_prep = time.perf_counter()
+        support_cfg = self.get_support_config()
+        target_shots = int(shots_per_class if shots_per_class is not None else support_cfg["shots_per_class"])
+        min_shots = int(min_shots_per_class if min_shots_per_class is not None else support_cfg["min_shots_per_class"])
+        if min_shots < 1:
+            raise ValueError(f"min_shots_per_class ({min_shots}) must be >= 1.")
+        if min_shots > target_shots:
+            raise ValueError(f"min_shots_per_class ({min_shots}) cannot exceed shots_per_class ({target_shots}).")
         base_dir = Path(__file__).resolve().parent.parent.parent
         dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 
@@ -739,8 +749,28 @@ class FewShotSupportManager:
                 if cat_anchors or cat_medoids:
                     catalog_resolved_by_code[sc] = (cat_anchors, cat_medoids)
 
-        new_codes_set = {item["sign_code"] for item in verified_cand_pool if item["sign_code"] not in sign_code_to_class}
-        new_codes_set.update(sc for sc in catalog_resolved_by_code.keys() if sc not in sign_code_to_class)
+        candidate_new_codes = {item["sign_code"] for item in verified_cand_pool if item["sign_code"] not in sign_code_to_class}
+        candidate_new_codes.update(sc for sc in catalog_resolved_by_code.keys() if sc not in sign_code_to_class)
+        new_codes_set = set()
+        skipped_new_codes: Dict[str, int] = {}
+        for sc in sorted(candidate_new_codes):
+            unique_keys = set()
+            cat_anchors, cat_medoids = catalog_resolved_by_code.get(sc, ([], []))
+            for _, sk in cat_anchors + cat_medoids:
+                unique_keys.add(canonicalize_shot_key(sk) or sk)
+            for item in verified_cand_pool:
+                if item["sign_code"] == sc:
+                    sk = item["s3_key"]
+                    unique_keys.add(canonicalize_shot_key(sk) or sk)
+            shot_count = len(unique_keys)
+            if not force and shot_count < min_shots:
+                skipped_new_codes[sc] = shot_count
+                continue
+            new_codes_set.add(sc)
+
+        if skipped_new_codes:
+            logger.warning(f"Skipping {len(skipped_new_codes)} new class(es) below min_shots_per_class={min_shots}: {skipped_new_codes}")
+
         new_class_indices = set()
         next_class_idx = (max(class_index_to_id.keys()) + 1) if class_index_to_id else 0
 
@@ -863,8 +893,6 @@ class FewShotSupportManager:
         prep_ms = round((time.perf_counter() - t0_prep) * 1000.0, 2)
 
         t0_build = time.perf_counter()
-        support_cfg = self.get_support_config()
-        target_shots = shots_per_class if shots_per_class is not None else support_cfg["shots_per_class"]
         target_anchors = num_anchors if num_anchors is not None else support_cfg["num_anchors"]
         target_medoids = (
             num_medoids
